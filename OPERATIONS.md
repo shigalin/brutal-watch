@@ -2,7 +2,7 @@
 
 管理程序独立部署在 Linux 宿主机，不修改节点代码、镜像或系统默认拥塞算法。不连接面板、不保存 SSH 密码。安装器可安装官方模块；只有传入 `--configure-node` 才允许调整 Compose 并重建目标节点。
 
-默认配置：容器 `xboard-node`，TCP 端口 `2053`，每个公网 IP 共享 **200 Mbps**，每分钟从 `/proc/PID/fd` 与 `/proc/PID/net/tcp{,6}` 采集，最后一次采集到该 IP 后保留 **1800 秒**。同一 IP 更新原记录，不追加历史。
+默认配置：容器 `xboard-node`，TCP 端口 `443`，每个公网 IP 共享 **200 Mbps**，每分钟从 `/proc/PID/fd` 与 `/proc/PID/net/tcp{,6}` 采集，最后一次采集到该 IP 后保留 **1800 秒**。同一 IP 更新原记录，不追加历史。
 
 **MPTCP 兼容性要求：** `6.7.9-bbrplus` 上的 MPTCP 监听器配合原版 IP 规则曾触发 `mptcp_stream_accept` 内核异常。目标服务器现已采用 [Go 官方配置](https://go.dev/doc/godebug#go-124) `GODEBUG=multipathtcp=0`，重建后实测 2053 监听 socket 为普通 TCP（协议号 6），继续使用官方原版模块，没有修改模块源码。不要移除这个环境变量或显式开启 `tcp_multi_path`；其他机器也需要先验证普通 TCP 接入。仅有模块编译、加载成功不代表接入兼容。
 

@@ -33,7 +33,7 @@ usage() {
   --keep-module        卸载时保留内核模块、brutalctl 和 DKMS 构建入口
   --unload-module      允许移除当前已加载的 brutal 模块（包括外部安装的模块），必要时中断目标节点连接
   --container NAME     目标容器（首次安装默认 xboard-node）
-  --ports 2053,443      节点监听端口（首次安装默认 2053）
+  --ports 443,8443      节点监听端口（首次安装默认 443）
   --rate-mbps MBPS      每个 IP 的目标速率（首次安装默认 200 Mbps）
   --ttl-seconds 1800    最后出现后的保留时间
   --max-ips 1024        最大状态条目数

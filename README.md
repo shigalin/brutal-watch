@@ -17,14 +17,14 @@
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/shigalin/brutal-watch/main/install.sh) \
-  --container xboard-node --ports 2053 --configure-node --enable
+  --container xboard-node --ports 443 --configure-node --enable
 ```
 
 若节点已经配置为普通 TCP，可以省略 `--configure-node`。只安装、不调整节点或启用加速：
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/shigalin/brutal-watch/main/install.sh) \
-  --container xboard-node --ports 2053
+  --container xboard-node --ports 443
 ```
 
 安装前未通过普通 TCP 检查会停止，不会硬开加速。默认将旧 v2 模块升级到项目固定的最新官方稳定版（当前 **v2.0.1**），版本相同则跳过重编译；只有显式传入 `--skip-module` 才保留现有 v2 模块。目标版本随本项目更新，不在安装时动态追踪上游未核验的发布。
@@ -36,7 +36,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/shigalin/brutal-watch/main/i
 ```bash
 git clone https://github.com/shigalin/brutal-watch.git
 cd brutal-watch
-bash install.sh --container xboard-node --ports 2053 --configure-node --enable
+bash install.sh --container xboard-node --ports 443 --configure-node --enable
 ```
 
 安装其他分支或固定提交时，设置 `BRUTAL_WATCH_REF`，并从同一 ref 下载入口脚本。重复安装会自动执行 `brutal-watch off` 并确认规则清理完成；显式传入的配置参数覆盖旧值，未传入的配置及状态清理机制保留。配置有变化时，先备份到 `/etc/brutal-watch/config.json.bak.<时间戳>` 再原子写入；配置相同则不重写、不新增备份。
@@ -152,7 +152,7 @@ cp -p /etc/brutal-watch/config.json "/etc/brutal-watch/config.json.bak.$(date +%
 ```json
 {
   "container": "xboard-node",
-  "ports": [2053],
+  "ports": [443],
   "rate_mbps": 200,
   "ttl_seconds": 1800,
   "max_ips": 1024,
