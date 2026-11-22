@@ -2,7 +2,7 @@
 
 在 Linux Docker 节点宿主机上，自动为客户端公网 IP 配置 **TCP Brutal v2**。
 
-- 默认每分钟采集一次，每个 IP 共享 **100 Mbps**。
+- 默认每分钟采集一次，每个 IP 共享 **200 Mbps**。
 - 再次发现 IP 就续期；最后出现 **30 分钟**后清理。
 - `on / off / status / check`，支持开机自启和状态容量上限。
 - 使用 HyNetworks 官方原版模块与标准 DKMS，不维护自定义内核补丁。
@@ -96,7 +96,7 @@ brutal-watch status
 | `module_loaded` | `true` 表示模块已加载，不代表加速一定已开启 |
 | `last_scan` | 最近一次成功采集的 Unix 时间戳，应随定时任务更新 |
 | `entries` | 当前维护的 IP 记录；无人连接时可以为空 |
-| `entries.<IP>.rate_mbps` | 该 IP 的配置速率，默认 100 Mbps |
+| `entries.<IP>.rate_mbps` | 该 IP 的配置速率，默认 200 Mbps |
 | `entries.<IP>.remaining_seconds` | 距离规则到期的剩余秒数 |
 | `entries.<IP>.rule_verified` / `route_verified` | 都为 `true` 表示当前规则和路由核对通过 |
 | `entries.<IP>.members` | 该规则组中的连接数；大于 0 表示已有连接加入组 |
@@ -111,7 +111,7 @@ brutalctl list
 
 `MEMBERS` 表示连接数，`SENT(MB)` 增长表示组内有发送流量。**本工具使用协议号 234 管理路由，而 `brutalctl` 的 `ROUTE` 列只识别其自身的 233 路由，因此可能显示 `no`；请以 `brutal-watch status` 中的 `route_verified` 为准。**
 
-规则配置成功、存在流量和实际网速提升是不同的验证结果，不能只凭 `rate_mbps: 100` 就认为实际速度达到了 100 Mbps。
+规则配置成功、存在流量和实际网速提升是不同的验证结果，不能只凭 `rate_mbps: 200` 就认为实际速度达到了 200 Mbps。
 
 ### 理解 30 分钟续期
 
@@ -153,7 +153,7 @@ cp -p /etc/brutal-watch/config.json "/etc/brutal-watch/config.json.bak.$(date +%
 {
   "container": "xboard-node",
   "ports": [2053],
-  "rate_mbps": 100,
+  "rate_mbps": 200,
   "ttl_seconds": 1800,
   "max_ips": 1024,
   "exclude_cidrs": []
@@ -269,7 +269,7 @@ brutal-watch check && brutal-watch on
 - 新增规则只影响之后新建的 TCP 连接；不会自动接管首次采集到的旧连接。
 - 删除规则或 `off` 不强断现有连接，已有 Brutal 连接要等自然关闭。状态中的未知连接数用 `null` 表示，不伪装成 0。
 - 速率按 IP 共享，不按账号或连接分配；同 NAT 用户以及发往该 IP 的其他 TCP 服务可能共享。
-- 100 Mbps 是配置目标，不保证实际吞吐，也不是套餐限速或计费机制。
+- 200 Mbps 是配置目标，不保证实际吞吐，也不是套餐限速或计费机制。
 - 不与原有 `multiplex.brutal` / `smux.brutal-opts` 叠加使用；不设置系统默认拥塞算法。
 - 不要在加速开启期间将节点改回 MPTCP。定时检查发现不安全监听会撤下本工具规则，但无法消除外部重建到下一次采集之间的窗口。
 - 本工具不会自动修复已发生的内核崩溃、强卸载模块、强杀节点或重启服务器。
