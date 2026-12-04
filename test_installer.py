@@ -115,7 +115,7 @@ main %s
         self.assertIn('setup.py config --container custom-node --ports 443 --rate-mbps 200', result.stdout)
 
     def test_current_version_or_skip_module_needs_no_build_preparation(self):
-        for skip, version in ((False, '2.0.1'), (True, '2.0.0')):
+        for skip, version in ((False, '2.0.2'), (True, '2.0.1')):
             script = '''source "$1/install.sh"
 SKIP_MODULE=$2
 modinfo() { echo "$mock_version"; }
@@ -358,35 +358,35 @@ modinfo() { if [[ -n "$mock_disk" ]]; then echo "$mock_disk"; else [[ "$unknown"
 loaded_module_version() { printf '%s' "$mock_loaded"; }
 module_has_rules() { [[ -n "$mock_loaded" ]]; }
 # Model the dpkg comparison; no host packages or kernel modules are touched.
-dpkg() { [[ "$2" == 2.0.2 || "$2" == 2.1.0 ]]; }
+dpkg() { [[ "$2" == 2.0.3 || "$2" == 2.1.0 ]]; }
 module_mode
 '''
         return subprocess.run(['bash', '-c', script, 'test', str(ROOT), disk, loaded,
                                str(int(skip)), str(int(unknown))], capture_output=True, text=True)
 
     def test_default_installs_missing_or_upgrades_old_v2(self):
-        for disk, loaded in (('', ''), ('2.0.0', ''), ('2.0.0', '2.0.0'), ('', '2.0.0')):
+        for disk, loaded in (('', ''), ('2.0.0', ''), ('2.0.1', '2.0.1'), ('', '2.0.1')):
             with self.subTest(disk=disk, loaded=loaded):
                 result = self.mode(disk, loaded)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), 'build')
 
     def test_current_disk_version_does_not_rebuild(self):
-        for loaded in ('', '2.0.1'):
-            result = self.mode('2.0.1', loaded)
+        for loaded in ('', '2.0.2'):
+            result = self.mode('2.0.2', loaded)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), 'existing')
 
     def test_default_pending_upgrade_is_rejected_during_preparation(self):
-        result = self.mode('2.0.1', '2.0.0')
+        result = self.mode('2.0.2', '2.0.1')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('手动重启', result.stderr)
         self.assertNotIn('existing', result.stdout)
 
     def test_unsupported_unknown_and_newer_versions_are_not_overwritten(self):
         for disk, loaded, unknown in (('1.0.2', '', False), ('custom', '', False),
-                                     ('', '', True), ('2.0.2', '', False),
-                                     ('2.0.1', '2.1.0', False)):
+                                     ('', '', True), ('2.0.3', '', False),
+                                     ('2.0.2', '2.1.0', False)):
             with self.subTest(disk=disk, loaded=loaded, unknown=unknown):
                 result = self.mode(disk, loaded, unknown=unknown)
                 self.assertNotEqual(result.returncode, 0)
@@ -395,11 +395,11 @@ module_mode
     def test_skip_preserves_old_version_but_cannot_hide_pending_upgrade(self):
         self.assertEqual(self.mode('2.0.0', '', skip=True).stdout.strip(), 'existing')
         self.assertEqual(self.mode('2.0.0', '2.0.0', skip=True).stdout.strip(), 'loaded')
-        result = self.mode('2.0.1', '2.0.0', skip=True)
+        result = self.mode('2.0.2', '2.0.1', skip=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('手动重启', result.stderr)
 
-    def verify(self, disk='2.0.1', loaded='', after='2.0.1', rules=True, main=False):
+    def verify(self, disk='2.0.2', loaded='', after='2.0.2', rules=True, main=False):
         script = '''source "$1/install.sh"
 mock_disk=$2; current=$3; after=$4; rules=$5
 modinfo() { printf '%s' "$mock_disk"; }
@@ -431,7 +431,7 @@ main --enable
                                str(int(rules))], capture_output=True, text=True)
 
     def test_pending_upgrade_never_loads_or_enables(self):
-        result = self.verify(loaded='2.0.0', main=True)
+        result = self.verify(loaded='2.0.1', main=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('已安装到磁盘', result.stderr)
         self.assertIn('升级尚未生效', result.stderr)
@@ -439,14 +439,14 @@ main --enable
         self.assertNotIn('watch:', result.stdout)
 
     def test_new_install_and_post_reboot_can_finish(self):
-        for loaded in ('', '2.0.1'):
+        for loaded in ('', '2.0.2'):
             result = self.verify(loaded=loaded, main=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('watch:check', result.stdout)
             self.assertIn('watch:on', result.stdout)
 
     def test_disk_load_and_interface_failures_never_enable(self):
-        for values in ({'disk': '2.0.0'}, {'after': '2.0.0'}, {'rules': False}):
+        for values in ({'disk': '2.0.1'}, {'after': '2.0.1'}, {'rules': False}):
             with self.subTest(values=values):
                 result = self.verify(main=True, **values)
                 self.assertNotEqual(result.returncode, 0)
@@ -490,8 +490,8 @@ check_docker() { :; }
 acquire_install_lock() { :; }
 install_dependencies() { :; }
 project_source() { SOURCE_DIR=/unused; }
-modinfo() { if [[ "$mock_case" == pending ]]; then echo 2.0.1; else echo 2.0.0; fi; }
-loaded_module_version() { echo 2.0.0; }
+modinfo() { if [[ "$mock_case" == pending ]]; then echo 2.0.2; else echo 2.0.1; fi; }
+loaded_module_version() { echo 2.0.1; }
 dpkg() { return 1; }
 install_packages() { echo unexpected-package-install; return 1; }
 stop_existing_watch() { echo unexpected-off; return 1; }
@@ -505,7 +505,7 @@ stop_existing_watch() { echo unexpected-off; return 1; }
             staged = path / 'work' / 'module'
             if case == 'valid':
                 self.assertEqual((staged / '.brutal-watch-upstream').read_text().strip(), commit)
-                self.assertIn('PACKAGE_VERSION=2.0.1-', (staged / 'dkms.conf').read_text())
+                self.assertEqual((staged / 'dkms.conf').read_text(), 'PACKAGE_VERSION=2.0.2-bw9269159\n')
                 self.assertFalse(source.exists())
                 self.assertFalse(override.exists())
             if case == 'unknown-source':

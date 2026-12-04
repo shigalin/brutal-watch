@@ -38,13 +38,13 @@
 
 节点恢复记录 `/var/lib/brutal-watch/uninstall-node.json` 由卸载器在停止前原子写入，保存具体容器 ID、名称和配置端口。所有卸载模式先在运行锁内恢复遗留记录，再执行预检、关闭及移除流程。恢复只针对记录中的 ID；在 60 秒窗口内，同一容器主进程连续 3 次持有所有配置 TCP 监听端口才清除记录。仅 Docker Running 不算完成，监听通过也不代表面板和客户端连接已验证。恢复失败保留记录及工具，重试不依赖模块仍在内存。Ctrl+C/SIGTERM 进入恢复流程，恢复期间忽略重复信号；断电或 SIGKILL 后需再次执行卸载，不提供开机自动恢复。无记录的已停止容器保持停止，旧版遗留停止状态需手动处理。
 
-DKMS 包名是 `tcp-brutal`，实际内核模块名是 `brutal`。当前固定官方 v2.0.1（提交 `d2397ff8bca04a29fd2de01cf7d2d4b825224de8`，下载归档校验 SHA256）；目标版本随本项目更新，不动态追踪上游发布。新安装的源码及 DKMS 构建配置保存在 `/usr/src/tcp-brutal-2.0.1-bwd2397ff`、`/etc/dkms/tcp-brutal-2.0.1-bwd2397ff.conf`，构建入口为 `/usr/local/libexec/brutal-watch/module-build`。旧 v2 默认升级，同版本或 `--skip-module` 复用手工安装时不转换为 DKMS。
+DKMS 包名是 `tcp-brutal`，实际内核模块名是 `brutal`。当前固定官方 v2.0.2（提交 `926915970780324448f7d37f502be2fba20e89f3`，下载归档校验 SHA256）；目标版本随本项目更新，不动态追踪上游发布。新安装的源码及 DKMS 构建配置保存在 `/usr/src/tcp-brutal-2.0.2-bw9269159`、`/etc/dkms/tcp-brutal-2.0.2-bw9269159.conf`，构建入口为 `/usr/local/libexec/brutal-watch/module-build`。旧 v2 默认升级，同版本或 `--skip-module` 复用手工安装时不转换为 DKMS。
 
-直接重跑安装入口，无需手动 `off` 或额外升级参数。安装器会自动调用已有工具关闭加速、确认本工具规则和路由清理完成，再更新文件。旧项目 DKMS 版本（如 `2.0.0-bw644db52`）和官方/手工安装的 v2.0.0 均进入新版本构建流程；不使用强制安装、不删除旧源码及 DKMS 注册。升级只针对当前运行内核，其他内核及外部安装任务由管理员协调。未知版本、v1 或高于目标的版本会拒绝覆盖。安装成功后默认保持关闭，只有 `--enable` 才会在检查通过后自动开启。
+直接重跑安装入口，无需手动 `off` 或额外升级参数。安装器会自动调用已有工具关闭加速、确认本工具规则和路由清理完成，再更新文件。旧项目 DKMS 版本（如 `2.0.1-bwd2397ff`）和官方或手工安装的 v2.0.0、v2.0.1 均进入新版本构建流程；不使用强制安装、不删除旧源码及 DKMS 注册。升级只针对当前运行内核，其他内核及外部安装任务由管理员协调。未知版本、v1 或高于目标的版本会拒绝覆盖。安装成功后默认保持关闭，只有 `--enable` 才会在检查通过后自动开启。
 
 安装器分别验证 `modinfo -F version brutal` 的磁盘版本和 `/sys/module/brutal/version` 的实际加载版本。磁盘已更新、内存仍为旧版时，返回非零并提示待重启，停止后续检查和自动开启。不会强卸载模块或自动重启；管理员安排重启后重跑安装器，确认版本及普通 TCP 检查通过，再 `brutal-watch on`。同版本复用不需要重新编译。DKMS 安装失败或磁盘仍指向旧模块时，保持关闭，核查 `dkms status`、`modinfo -n brutal` 后重试；不能以磁盘文件更新宣称运行中升级已生效。独立 `brutal-watch check/on` 没有磁盘与加载版本比较，检查通过也不代表升级生效；待重启时应按安装器提示完成验证。
 
-编译入口优先读取 headers 的 `include/config/auto.conf`，不存在时使用 `.config`，与上游 Makefile 的配置选择顺序一致。GCC 内核沿用匹配本机 GCC、必要时使用 GCC 容器的流程。Clang 内核在 `--compiler auto` / `native` 下由安装器补齐 `clang`、`lld`、`llvm`，由上游 Makefile 自动传入 `LLVM=1`，本地不重复传参，也不传入 GCC 的 `CC=` 覆盖；显式选择 `--compiler docker` 会拒绝，因为现有容器编译路径仅支持 GCC。定制内核若要求其他 LLVM 版本，需准备兼容工具链；后续 DKMS 重建也要求工具链可用。BBRv3 内核的 TSO 钩子兼容完全使用官方 v2.0.1 实现。
+编译入口优先读取 headers 的 `include/config/auto.conf`，不存在时使用 `.config`，与上游 Makefile 的配置选择顺序一致。GCC 内核沿用匹配本机 GCC、必要时使用 GCC 容器的流程。Clang 内核在 `--compiler auto` / `native` 下由安装器补齐 `clang`、`lld`、`llvm`，由上游 Makefile 自动传入 `LLVM=1`，本地不重复传参，也不传入 GCC 的 `CC=` 覆盖；显式选择 `--compiler docker` 会拒绝，因为现有容器编译路径仅支持 GCC。定制内核若要求其他 LLVM 版本，需准备兼容工具链；后续 DKMS 重建也要求工具链可用。官方 v2.0.2 的 TSO 钩子检测兼容 Linux 7.4 的 `u32` 参数和带 BBRv3 补丁内核的 `unsigned int` 参数。
 
 ```text
 brutal-watch check   # 只读检查模块接口、实际 TCP 协议、容器、端口、策略路由及状态文件
@@ -98,8 +98,8 @@ bash -n install.sh scripts/module-build.sh
 
 ## 上游依据
 
-- [TCP Brutal v2.0.1 发布说明](https://github.com/HyNetworks/tcp-brutal/releases/tag/v2.0.1)
+- [TCP Brutal v2.0.2 发布说明](https://github.com/HyNetworks/tcp-brutal/releases/tag/v2.0.2)
 - [Clang 内核构建支持](https://github.com/HyNetworks/tcp-brutal/commit/b885a05541f99d9f741a92f5b38a1418fce7fa10)
-- [规则接口与删除生命周期](https://github.com/HyNetworks/tcp-brutal/blob/d2397ff8bca04a29fd2de01cf7d2d4b825224de8/brutal_rules.c)
-- [brutalctl 的路由管理实现](https://github.com/HyNetworks/tcp-brutal/blob/d2397ff8bca04a29fd2de01cf7d2d4b825224de8/tools/brutalctl.c)
+- [规则接口与删除生命周期](https://github.com/HyNetworks/tcp-brutal/blob/926915970780324448f7d37f502be2fba20e89f3/brutal_rules.c)
+- [brutalctl 的路由管理实现](https://github.com/HyNetworks/tcp-brutal/blob/926915970780324448f7d37f502be2fba20e89f3/tools/brutalctl.c)
 - [iproute2 路由输出实现](https://github.com/iproute2/iproute2/blob/main/ip/iproute.c)

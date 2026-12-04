@@ -27,7 +27,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/shigalin/brutal-watch/main/i
   --container xboard-node --ports 443
 ```
 
-安装前未通过普通 TCP 检查会停止，不会硬开加速。默认将旧 v2 模块升级到项目固定的最新官方稳定版（当前 **v2.0.1**），版本相同则跳过重编译；只有显式传入 `--skip-module` 才保留现有 v2 模块。目标版本随本项目更新，不在安装时动态追踪上游未核验的发布。
+安装前未通过普通 TCP 检查会停止，不会硬开加速。默认将旧 v2 模块升级到项目固定的最新官方稳定版（当前 **v2.0.2**），版本相同则跳过重编译；只有显式传入 `--skip-module` 才保留现有 v2 模块。目标版本随本项目更新，不在安装时动态追踪上游未核验的发布。
 
 安装器先只读校验有效配置（首次安装在默认值上应用本次参数，重复安装仅更新显式传入的参数，其余保留）。未传 `--configure-node` 时，再按合并后的配置验证节点的普通 TCP 监听；随后准备模块所需的 headers、DKMS 和编译工具链，以上完成后才关闭已有加速。配置备份、写入及显式授权的节点重建仍在关闭、清理并取得运行锁后执行。
 
@@ -211,7 +211,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/shigalin/brutal-watch/main/i
 
 若磁盘已是目标版本、内存仍为旧版，预检会在 `off` 前提示待重启并退出，保持当前加速状态。需要构建时，已有源码归属、外部 DKMS 覆盖配置检查及上游归档下载、SHA256 校验、解包均在 `off` 前完成；新源码暂存于临时目录，正式写入、编译和 DKMS 安装仍在关闭后执行，写入前再次检查归属。
 
-重复安装默认更新工具，并将此前安装的旧 v2 模块升级至当前目标版本；包括本项目的 `2.0.0-bw644db52`、官方 DKMS 或手工安装的 v2.0.0。需要升级时使用本项目的 DKMS 构建入口，不强制覆盖 DKMS 拒绝替换的模块，不自动删除旧源码或旧 DKMS 注册。已有比目标更新的版本、v1 或无法识别的版本会停止，避免降级或错误迁移。安装成功后默认保持关闭；希望检查通过后自动开启，可在安装命令后加 `--enable`。
+重复安装默认更新工具，并将此前安装的旧 v2 模块升级至当前目标版本，包括本项目、官方 DKMS 或手工安装的 v2.0.0 和 v2.0.1。需要升级时使用本项目的 DKMS 构建入口，不强制覆盖 DKMS 拒绝替换的模块，不自动删除旧源码或旧 DKMS 注册。已有比目标更新的版本、v1 或无法识别的版本会停止，避免降级或错误迁移。安装成功后默认保持关闭；希望检查通过后自动开启，可在安装命令后加 `--enable`。
 
 **`off` 不会卸载旧模块。** 新版安装到磁盘后，如果 `/sys/module/brutal/version` 仍为旧版，安装器会以非零状态退出并明确提示“升级尚未生效”，即使传入 `--enable` 也不会开启加速。此时请安排维护窗口手动重启主机（会中断连接），重启后重新运行上面的安装命令验证；不会重复编译已经安装的目标版本。安装器不会自动重启、强卸载模块或断开现有连接。这里的版本一致性限制属于安装器；独立的 `brutal-watch check/on` 只检查规则接口等运行条件，不校验磁盘与加载版本，不能把它们通过视为模块升级已生效。
 
@@ -219,7 +219,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/shigalin/brutal-watch/main/i
 
 ```bash
 modinfo -F version brutal       # 当前内核在磁盘上的模块版本
-cat /sys/module/brutal/version # 当前实际加载版本；本次升级两者应均为 2.0.1
+cat /sys/module/brutal/version # 当前实际加载版本；本次升级两者应均为 2.0.2
 brutal-watch check && brutal-watch on
 ```
 
@@ -235,7 +235,7 @@ brutal-watch check && brutal-watch on
 | --- | --- |
 | 宿主机 GCC 10、内核由 GCC 13 编译 | 读取内核配置，优先用匹配 GCC；没有则用官方 GCC 容器编译，不取消内核安全编译选项 |
 | Clang 构建的内核 | `auto` / `native` 安装本机 clang、lld、llvm，沿用上游 `LLVM=1` 构建；`docker` 目前仅支持 GCC |
-| XanMod 等带 BBRv3 补丁的内核 | 使用官方 v2.0.1 对 `tso_segs` / `min_tso_segs` 的自动检测，不维护本地内核补丁 |
+| Linux 7.4、XanMod 等使用 `tso_segs` 的内核 | 使用官方 v2.0.2 对 `tso_segs` / `min_tso_segs` 的自动检测，兼容 `u32` 和 `unsigned int` 参数 |
 | Debian 官方旧内核的 headers 已退出当前源 | 先使用当前 APT 源；没有候选包时，按已安装内核包的精确版本查找 Debian Snapshot。通过临时隔离的 APT 索引和系统 `debian-archive-keyring` 验证 Release/Packages，再用已认证包记录中的 SHA256 校验下载文件，核对包名称、版本、架构和源码来源并模拟安装；需要删除或替换已有包、安装内核或相关系统服务时停止 |
 | 定制内核或无法确认来源的内核缺 headers | 在调整节点前停止，提示准备提供方的匹配 headers；不会猜测版本、替换内核或重启服务器 |
 | `latin-1` 等输出编码不能打印中文 | 命令行工具及安装辅助程序使用 UTF-8 输出，不修改宿主机 locale |
