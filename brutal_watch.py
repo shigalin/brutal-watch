@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone, opt-in TCP Brutal v2 IP rule manager. Python standard library only."""
+"""Standalone, opt-in TCP Brutal v2 IP rule manager."""
 
 import argparse
 import contextlib
@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import subprocess
 import socket
+import stat
 import sys
 import time
 
@@ -84,6 +85,9 @@ def merge_config(current, args):
         value = getattr(args, key, None)
         if value is not None:
             cfg[key] = value
+    if cfg['ports'] == 'auto':
+        cfg = validate_config(dict(cfg, ports=current['ports']))
+        cfg['ports'] = Host().discover_ports(cfg['container'])
     return validate_config(cfg)
 
 
@@ -113,8 +117,8 @@ def save_config(path, cfg):
 
 
 def add_rule_config_options(parser):
-    parser.add_argument('--ports', type=lambda s: [int(x) for x in s.split(',')],
-                        help='完整的 TCP 端口列表，例如 443,8443')
+    parser.add_argument('--ports', type=lambda s: s if s == 'auto' else [int(x) for x in s.split(',')],
+                        help='完整的 TCP 端口列表，例如 443,8443，或用 auto 识别当前监听')
     parser.add_argument('--rate-mbps', type=int, help='每个 IP 的目标速率（Mbps）')
     parser.add_argument('--cwnd-gain', type=int, help='拥塞窗口增益（5–80，20 表示 2.0 倍）')
 
@@ -395,11 +399,17 @@ class Host:
     def policies(self, family):
         return json.loads(self.run(['ip', '-j', '-N', '-{}'.format(family), 'rule', 'show']))
 
-    def peers(self, cfg):
-        fmt = '{{.State.Pid}} {{.State.Running}} {{.HostConfig.NetworkMode}}'
-        info = self.run(['docker', 'inspect', '--format', fmt, cfg['container']]).split()
-        if len(info) != 3 or info[1] != 'true' or info[2] != 'host' or not info[0].isdigit() or int(info[0]) < 1:
+    def container_info(self, container):
+        fmt = '{{.State.Pid}} {{.State.Running}} {{.HostConfig.NetworkMode}} {{.Id}} {{.State.StartedAt}}'
+        info = self.run(['docker', 'inspect', '--format', fmt, container]).split()
+        if len(info) != 5 or info[1:3] != ['true', 'host'] or not info[0].isdigit() or int(info[0]) < 1:
             raise WatchError('目标容器未运行或不是 host 网络；本轮不作离线清理')
+        return info
+
+    def peers(self, cfg, *, expected_target=None):
+        info = self.container_info(cfg['container'])
+        if expected_target is not None:
+            self.check_port_target(cfg['container'], expected_target, info=info)
         pid = int(info[0])
         self.validate_plain_tcp(pid, cfg['ports'])
         root = PROC / str(pid)
@@ -417,12 +427,108 @@ class Host:
             tables.append((root / 'net/tcp6').read_text())
         peers = proc_peers(tables, inodes, cfg['ports'], cfg['exclude_cidrs'])
         # A restart during collection must not become an empty snapshot.
-        if self.run(['docker', 'inspect', '--format', fmt, cfg['container']]).split() != info:
+        if self.container_info(cfg['container']) != info:
             raise WatchError('采集时容器发生变化，跳过本轮')
         return peers
 
+    @staticmethod
+    def port_target(container, info):
+        return '{}:{}:{}'.format(container, info[3], info[4])
+
+    def check_port_target(self, container, expected, *, info=None):
+        if info is None:
+            info = self.container_info(container)
+        if self.port_target(container, info) != expected:
+            raise WatchError('预览后的目标容器已变化，请重新选择端口')
+        self.xboard_health_port(info)  # Reject a config reload since the preview.
+
+    def discover_ports(self, container, *, info=None):
+        if info is None:
+            info = self.container_info(container)
+        listeners = self.listener_protocols(int(info[0]))
+        health_port = self.xboard_health_port(info)
+        if self.container_info(container) != info:
+            raise WatchError('识别端口时容器发生变化，请重试')
+        # Include MPTCP candidates so --configure-node can convert them before enabling.
+        ports = sorted(port for port, protocols in listeners.items()
+                       if port != health_port and protocols & {socket.IPPROTO_TCP, 262})
+        if not ports:
+            raise WatchError('容器主进程没有可选的非回环业务 TCP 监听；请等待节点就绪或手动指定端口')
+        return ports
+
+    def xboard_health_port(self, info):
+        process = PROC / info[0]
+        executable = os.readlink(str(process / 'exe'))
+        if Path(executable).name not in ('xboard-node', 'xboard-node (deleted)'):
+            return None
+        try:
+            import yaml
+        except ImportError:
+            raise WatchError('识别 xboard-node 端口需要 PyYAML，也可手动填写端口列表') from None
+
+        try:
+            # Match the node's Go flag, default path, and first-instance health listener.
+            args = iter(os.fsdecode((process / 'cmdline').read_bytes()).rstrip('\0').split('\0')[1:])
+            config_path = 'config.yml'
+            for arg in args:
+                key, sep, value = arg.partition('=')
+                if key in ('-c', '--c'):
+                    config_path = value if sep else next(args)
+                elif arg in ('-', '--') or not arg.startswith('-'):
+                    break
+            path = Path(config_path)
+            base = process / ('root' if path.is_absolute() else 'cwd')
+            parts = path.parts[1:] if path.is_absolute() else path.parts
+            if not parts or '..' in parts:
+                raise ValueError('unsupported node config path')
+            started = datetime.datetime.fromisoformat(info[4].rstrip('Z')[:26]).replace(tzinfo=datetime.timezone.utc)
+            with contextlib.ExitStack() as files:
+                directory = os.open(str(base), os.O_RDONLY | os.O_DIRECTORY)
+                files.callback(os.close, directory)
+                # Open each component relative to the container directory. An absolute
+                # symlink below /proc/PID/root would otherwise resolve on the host.
+                for component in parts[:-1]:
+                    directory = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                    files.callback(os.close, directory)
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+                stream = files.enter_context(os.fdopen(fd, encoding='utf-8'))
+                before = os.fstat(stream.fileno())
+                if not stat.S_ISREG(before.st_mode) or before.st_ctime > started.timestamp():
+                    raise ValueError('node config newer than running container')
+                node = yaml.safe_load(stream)
+                after = base.joinpath(*parts).lstat()
+            if (before.st_dev, before.st_ino, before.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_ctime_ns):
+                raise ValueError('node config changed during discovery')
+            if node is None:
+                return None
+            if not isinstance(node, dict):
+                raise ValueError('node config schema')
+            instances = node.get('instances')
+            if instances is not None and not isinstance(instances, list):
+                raise ValueError('node instances schema')
+            health_owner = instances[0] if instances else node
+            if not isinstance(health_owner, dict):
+                raise ValueError('node instance schema')
+            port = health_owner.get('health_port')
+            if port is not None and (type(port) is not int or not 0 <= port <= 65535):
+                raise ValueError('node health port')
+            return port
+        except (OSError, ValueError, StopIteration, yaml.YAMLError):
+            # The YAML may contain credentials; omit captured parser/file errors.
+            raise WatchError('无法从启动配置确认 xboard-node 健康检查端口，请手动填写端口列表') from None
+
     def validate_plain_tcp(self, pid, ports):
         """Read SO_PROTOCOL from the real listener, without SOCK_DIAG or config guesses."""
+        found = self.listener_protocols(pid, ports)
+        for port, protocols in found.items():
+            unsupported = protocols - {socket.IPPROTO_TCP}
+            if unsupported:
+                raise UnsafeListener('端口 {} 的协议为 {}，必须先设置 GODEBUG=multipathtcp=0 并重建节点'.format(
+                    port, min(unsupported)))
+        if found.keys() != set(ports):
+            raise WatchError('目标监听端口尚未全部就绪')
+
+    def listener_protocols(self, pid, ports=None):
         tainted = PROC / 'sys/kernel/tainted'
         if tainted.exists() and int(tainted.read_text().strip()) & (1 << 7):
             raise UnsafeListener('当前内核发生过 Oops；需要先维护恢复主机，不能仅靠修改配置重新开启')
@@ -432,7 +538,7 @@ class Host:
             if ctypes.get_errno() == 3:
                 raise WatchError('节点在检查时退出，跳过本轮')
             raise UnsafeListener('无法打开节点 pidfd，不能安全确认 TCP 协议')
-        found = set()
+        found = {}
         try:
             for entry in (PROC / str(pid) / 'fd').iterdir():
                 try:
@@ -452,18 +558,19 @@ class Host:
                             continue
                         if not conn.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
                             continue
-                        port = conn.getsockname()[1]
-                        if port in ports:
-                            protocol = conn.getsockopt(socket.SOL_SOCKET, 38)  # SO_PROTOCOL
-                            if protocol != socket.IPPROTO_TCP:
-                                raise UnsafeListener('端口 {} 的协议为 {}，必须先设置 GODEBUG=multipathtcp=0 并重建节点'.format(port, protocol))
-                            found.add(port)
+                        address, port = conn.getsockname()[:2]
+                        if ports is None:
+                            if ipaddress.ip_address(canonical_ip(address.split('%', 1)[0])).is_loopback:
+                                continue
+                        elif port not in ports:
+                            continue
+                        protocol = conn.getsockopt(socket.SOL_SOCKET, 38)  # SO_PROTOCOL
+                        found.setdefault(port, set()).add(protocol)
                 except OSError as exc:
                     raise UnsafeListener('无法读取节点监听 socket 的协议') from exc
-            if found != set(ports):
-                raise WatchError('目标监听端口尚未全部就绪')
         finally:
             os.close(pidfd)
+        return found
 
     def timer(self, action, *, wait=False):
         if action in ('start', 'stop') and not wait:
@@ -640,10 +747,10 @@ class Manager:
             entry['checked_at'] = self.now
             self.save()
 
-    def on(self):
+    def on(self, *, expected_target=None):
         if self.data.get('blocked_reason'):
             raise WatchError('禁止重新开启：' + self.data['blocked_reason'])
-        self.host.peers(self.cfg)  # Refuse enabling against the wrong process/network mode.
+        self.host.peers(self.cfg, expected_target=expected_target)
         self.host.module(load=True)
         self.host.run(['systemctl', 'cat', TIMER])
         was_enabled = self.data['enabled']
@@ -652,6 +759,8 @@ class Manager:
             self.host.timer('enable')
             # Wait for the timer unit itself. Any tick it starts waits for the runtime lock.
             self.host.timer('start', wait=True)
+            if expected_target is not None:
+                self.host.check_port_target(self.cfg['container'], expected_target)
             self.data['enabled'] = True
             self.data.pop('resume_after_configure', None)
             self.save()
@@ -689,13 +798,19 @@ class Manager:
 
     def configure(self, args, *, update):
         current = config_load(CONFIG)
+        expected_target = args.expect_target
+        if expected_target is not None and current['container'] != expected_target.partition(':')[0]:
+            raise WatchError('预览后的目标容器已变化，请重新选择端口')
         cfg = merge_config(current, args)
         pending = self.data.get('resume_after_configure', False)
-        if update and (cfg != current or pending):
-            resume = self.data['enabled'] or pending
-            if resume and self.data.get('blocked_reason'):
-                raise WatchError('禁止重新开启：' + self.data['blocked_reason'])
-            if resume or cfg['ports'] != current['ports']:
+        changed = update and (cfg != current or pending)
+        resume = self.data['enabled'] or pending
+        if changed and resume and self.data.get('blocked_reason'):
+            raise WatchError('禁止重新开启：' + self.data['blocked_reason'])
+        if expected_target is not None:
+            self.host.peers(cfg, expected_target=expected_target)
+        if changed:
+            if expected_target is None and (resume or cfg['ports'] != current['ports']):
                 self.host.peers(cfg)  # Reject invalid listeners before pausing working rules.
             if self.data['enabled']:
                 self.host.module()
@@ -706,12 +821,14 @@ class Manager:
                     raise WatchError('暂停加速失败，原配置已保留：' + self.data['error'])
                 if self.data['entries'] and len(self.data['entries']) >= previous:
                     raise WatchError('规则清理没有进展，原配置已保留。请用 brutal-watch status 查看。')
+            if expected_target is not None:
+                self.host.check_port_target(cfg['container'], expected_target)
             if cfg != current:
                 save_config(CONFIG, cfg)
                 print('配置已保存。')
             if resume:
                 self.cfg = cfg
-                self.on()
+                self.on(expected_target=expected_target)
                 error = self.data['error'] or next((e['error'] for e in self.data['entries'].values() if e['error']), '')
                 if error:
                     raise WatchError('应用新配置时出现错误：' + error)
@@ -765,16 +882,31 @@ def exclusive_lock(path, blocking=True):
 def main():
     configure_output()
     parser = argparse.ArgumentParser(description='独立 TCP Brutal v2 IP 规则管理；不修改节点部署')
-    parser.add_argument('command', choices=('check', 'on', 'off', 'status', 'tick', 'configure'))
+    parser.add_argument('command', choices=('check', 'on', 'off', 'status', 'tick', 'configure', 'ports'))
+    parser.add_argument('--with-target', action='store_true', help='列出端口时附带目标容器标识')
+    parser.add_argument('--expect-target', help='只在目标容器与端口预览一致时修改配置')
     add_rule_config_options(parser)
     args = parser.parse_args()
     update = any(value is not None for value in (args.ports, args.rate_mbps, args.cwnd_gain))
     if update and args.command != 'configure':
         parser.error('配置参数只用于 configure')
+    if args.with_target and args.command != 'ports':
+        parser.error('--with-target 只用于 ports')
+    if args.expect_target is not None and (args.command != 'configure' or not isinstance(args.ports, list)):
+        parser.error('--expect-target 需要 configure 和数字端口列表')
     if sys.platform != 'linux' or os.geteuid() != 0:
         parser.exit(1, '请在 Linux 宿主机上以 root 执行。\n')
     try:
         host = Host()
+        if args.command == 'ports':
+            container = config_load(CONFIG)['container']
+            info = host.container_info(container)
+            ports = ','.join(map(str, host.discover_ports(container, info=info)))
+            if args.with_target:
+                print(host.port_target(container, info), ports)
+            else:
+                print(ports)
+            return 0
         if args.command == 'check':
             cfg = config_load(CONFIG)
             data = Store(STATE).load(host.boot_id())

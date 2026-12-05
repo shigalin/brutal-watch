@@ -66,6 +66,12 @@ docker inspect -f '{{.HostConfig.NetworkMode}}' xboard-node
 
 网络模式应为 `host`。安装参数 `--ports` 填节点实际监听的 TCP 端口；多个端口必须都属于这个容器的主进程，不能把 SSH、Nginx 等其他进程的端口填进来。
 
+通过 [xboard-node 的 Compose 模板](https://github.com/shigalin/xboard-node/blob/compose/compose.yml) 部署时，默认容器名为 `xboard-node`，实际监听端口由节点运行时配置决定。安装菜单可在端口处输入 `auto`，查看识别结果后选定要监控的端口。识别只查看目标容器主进程在非回环地址上的 TCP 监听，并按 `xboard-node` 的启动配置排除 `health_port`。仅有健康检查监听或没有业务 TCP 监听时，自动识别会提示等待节点就绪。配置无法读取或在容器启动后改动过时，请手动填写实际监听的端口。
+
+已安装时可用 `brutal-watch ports` 查看候选端口，菜单「修改监控端口」也会显示列表。输入 `443` 可选择单端口，输入 `443,8443` 可同时选择两个端口。命令行的 `--ports auto` 会选用全部候选。预览后如果目标容器变更或重启，菜单会要求重新选择。自动识别只在运行命令时执行一次，写入配置的是实际端口列表。如果面板后来修改了节点端口，可再次识别和选定。
+
+识别可以列出 MPTCP 端口，但启用加速前仍须通过普通 TCP 检查。节点需要关闭默认 MPTCP 时，可在安装菜单授权调整 Compose 并重建，或显式传 `--configure-node`。重建会短暂断开节点连接。
+
 例如，目标容器为 `xboard-node`，监听 443 和 8443，首次安装时设置每个 IP 80 Mbps、保留 20 分钟：
 
 ```bash

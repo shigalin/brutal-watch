@@ -22,6 +22,7 @@ INSTALL_REQUESTED=0
 COMPILER=auto
 TMP_WORK=
 CONFIG_ARGS=()
+PORTS_INDEX=-1
 ARCHIVE_ARGS=()
 PACKAGE_INDEX_UPDATED=0
 
@@ -37,6 +38,7 @@ usage() {
   --unload-module      允许移除当前已加载的 brutal 模块（包括外部安装的模块），必要时中断目标节点连接
   --container NAME     目标容器（首次安装默认 xboard-node）
   --ports 443,8443      节点监听端口（首次安装默认 443）
+  --ports auto          从运行中的 host 网络容器识别当前 TCP 监听端口
   --rate-mbps MBPS      每个 IP 的目标速率（首次安装默认 200 Mbps）
   --cwnd-gain N         拥塞窗口增益，整数 5–80（首次安装默认 20，即 2.0 倍）
   --ttl-seconds 1800    最后出现后的保留时间
@@ -85,7 +87,9 @@ parse_args() {
       --container|--ports|--rate-mbps|--cwnd-gain|--ttl-seconds|--max-ips)
         INSTALL_REQUESTED=1
         (($# >= 2)) || die "$1 缺少参数"
-        CONFIG_ARGS+=("$1" "$2"); shift 2 ;;
+        CONFIG_ARGS+=("$1" "$2")
+        if [[ "$1" == --ports ]]; then PORTS_INDEX=$((${#CONFIG_ARGS[@]} - 1)); fi
+        shift 2 ;;
       *) die "未知选项 $1" ;;
     esac
   done
@@ -472,6 +476,30 @@ uninstall_main() {
   release_runtime_lock
 }
 
+resolve_auto_ports() {
+  ((PORTS_INDEX >= 0)) && [[ ${CONFIG_ARGS[PORTS_INDEX]} == auto ]] || return 0
+  local ports selection
+  local port_list_pattern='^[[:space:]]*[0-9]+[[:space:]]*(,[[:space:]]*[0-9]+[[:space:]]*)*$'
+  ports=$(python3 "$SOURCE_DIR/scripts/setup.py" detect-ports "${CONFIG_ARGS[@]}") \
+    || die '自动识别端口失败，尚未调整节点或关闭加速'
+  printf '识别到容器的 TCP 端口：%s。\n' "$ports"
+  if [[ ${confirm_auto_ports:-0} == 1 ]]; then
+    while :; do
+      IFS= read -r -p '回车使用以上端口，输入完整列表可替换，输入 0 取消安装：' selection || exit 0
+      case "$selection" in
+        0) exit 0 ;;
+        '') break ;;
+      esac
+      if [[ "$selection" =~ $port_list_pattern ]]; then
+        ports=$selection
+        break
+      fi
+      echo '请输入数字端口列表，例如 443 或 443,8443。'
+    done
+  fi
+  CONFIG_ARGS[PORTS_INDEX]=$ports
+}
+
 run_action() {
   parse_args "$@"
   if [[ "$UNINSTALL" == 1 ]]; then
@@ -486,6 +514,7 @@ run_action() {
   check_docker
   install_dependencies
   project_source
+  resolve_auto_ports
   if [[ "$CONFIGURE_NODE" == 1 ]]; then
     python3 "$SOURCE_DIR/scripts/setup.py" validate-config ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}
   else
@@ -524,10 +553,10 @@ menu_run() {
 }
 
 menu_install() {
-  local container ports configure enable
+  local container ports configure enable confirm_auto_ports=1
   local options=(--install)
   IFS= read -r -p '容器名 [回车使用当前值或默认 xboard-node]：' container || return 0
-  IFS= read -r -p 'TCP 端口列表 [回车使用当前值或默认 443]：' ports || return 0
+  IFS= read -r -p 'TCP 端口列表 [输入 auto 识别容器端口，回车使用当前值或默认 443]：' ports || return 0
   IFS= read -r -p '允许调整 Compose 并重建节点以禁用 MPTCP？重建会短暂断开连接 [y/N]：' configure || return 0
   IFS= read -r -p '安装通过后开启加速及开机自启？[y/N]：' enable || return 0
   [[ -z "$container" ]] || options+=(--container "$container")
@@ -558,7 +587,7 @@ EOF
 }
 
 menu() {
-  local choice value option prompt
+  local choice value option prompt preview target detected
   while :; do
     printf '\nbrutal-watch 管理菜单\n'
     if [[ -x "$WATCH_COMMAND" ]]; then
@@ -592,12 +621,33 @@ EOF
       3) menu_run "$WATCH_COMMAND" on; continue ;;
       4) menu_run "$WATCH_COMMAND" off; continue ;;
       5) option=--rate-mbps; prompt='每 IP 速率（Mbps，1–100000）' ;;
-      6) option=--ports; prompt='完整的 TCP 端口列表（如 443,8443）' ;;
+      6)
+        option=--ports
+        prompt='完整的 TCP 端口列表（如 443,8443）'
+        target= detected=
+        if preview=$("$WATCH_COMMAND" ports --with-target); then
+          IFS=' ' read -r target detected <<< "$preview"
+        fi
+        if [[ -n "$detected" ]]; then
+          printf '识别到容器的 TCP 端口：%s（目标 %s）。\n' "$detected" "${target%%:*}"
+          prompt+='，输入 auto 使用以上列表'
+        fi ;;
       7) option=--cwnd-gain; prompt='拥塞窗口增益（5–80，20 表示 2.0 倍）' ;;
     esac
     IFS= read -r -p "${prompt}，回车取消：" value || return 0
     [[ -n "$value" ]] || continue
-    menu_run "$WATCH_COMMAND" configure "$option" "$value"
+    if [[ "$choice" == 6 && "$value" == auto ]]; then
+      if [[ -z "$detected" ]]; then
+        echo '未识别到端口，请填写完整的 TCP 端口列表。'
+        continue
+      fi
+      value=$detected
+    fi
+    if [[ "$choice" == 6 && -n "$detected" ]]; then
+      menu_run "$WATCH_COMMAND" configure "$option" "$value" --expect-target "$target"
+    else
+      menu_run "$WATCH_COMMAND" configure "$option" "$value"
+    fi
   done
 }
 

@@ -16,12 +16,13 @@
 - TCP 表中的 `ESTABLISHED` 表示连接存在，不证明代理认证通过，也不表示正在传输数据。空闲长连接会持续续期；一分钟采样可能漏掉短连接。
 - 不要与该节点原来的 `multiplex.brutal` / 客户端 `smux.brutal-opts` 同时启用：默认锁定规则可能使旧接口收到 `EPERM`、协商失败。socket 协议检查不等于已关闭应用层 Brutal 选项，必须事先确认。
 - 首版仅支持 **Docker host 网络、容器主进程直接持有全部配置端口、普通 main 表单路径路由**。bridge、策略路由、多路径、带特殊 metrics 的路由会被拒绝，不会改造部署来适配。
+- `--ports auto` 在安装或修改配置时解析当前容器主进程的非回环 TCP 监听并保存数字列表。对 `xboard-node`，用启动配置排除 `health_port`。如果配置在容器启动后改动过，或无法核实健康端口，改用数字端口列表。启用前仍要校验全部选中的端口为普通 TCP。
 
 ## 文件
 
 | 文件 | 用途 |
 | --- | --- |
-| `brutal_watch.py` | 主程序，Python 3.7+，仅标准库 |
+| `brutal_watch.py` | 主程序，Python 3.7+。识别 `xboard-node` 端口时使用安装器提供的 PyYAML，日常采集和手动端口设置使用标准库 |
 | `config.example.json` | 默认配置 |
 | `brutal-watch.service` / `.timer` | 单次执行及每分钟调度 |
 | `install.sh` | 交互菜单、一键安装与卸载、依赖/模块处理，可选节点配置和开启 |

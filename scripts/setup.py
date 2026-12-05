@@ -236,7 +236,7 @@ def resolve_mptcp_block(cfg):
 def main():
     watch.configure_output()
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['idle', 'config', 'validate-config', 'configure-node', 'verify-node', 'resolve-mptcp-block'])
+    parser.add_argument('action', choices=['idle', 'config', 'validate-config', 'detect-ports', 'configure-node', 'verify-node', 'resolve-mptcp-block'])
     parser.add_argument('--container')
     watch.add_rule_config_options(parser)
     parser.add_argument('--ttl-seconds', type=int)
@@ -249,6 +249,9 @@ def main():
             write_config(args)
         elif args.action == 'validate-config':
             write_config(args, dry_run=True)
+        elif args.action == 'detect-ports':
+            cfg = write_config(args, dry_run=True)
+            print(','.join(map(str, cfg['ports'])))
         else:
             cfg = write_config(args, dry_run=True) if args.action == 'verify-node' else watch.config_load(watch.CONFIG)
             if args.action == 'configure-node': configure_node(cfg)

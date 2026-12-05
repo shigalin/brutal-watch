@@ -27,7 +27,10 @@ project_source() { SOURCE_DIR=/mock-source; }
 prepare_module() { echo prepare; %s; }
 install_tool() { echo tool; }
 install_module() { echo module; %s; }
-python3() { echo "python:$*"; if [[ "$*" == *verify-node* ]]; then %s; fi; }
+python3() {
+  if [[ "$2" == detect-ports ]]; then echo "python:$*" >&2; echo 443,9443; return; fi
+  echo "python:$*"; if [[ "$*" == *verify-node* ]]; then %s; fi
+}
 systemctl() { [[ "$1" == stop ]]; }
 brutal-watch() { echo "watch:$*"; if [[ "$1" == off ]]; then %s; fi; }
 main %s
@@ -114,6 +117,30 @@ main %s
         self.assertIn('verify-node --container custom-node --ports 443 --rate-mbps 200', result.stdout)
         self.assertIn('setup.py config --container custom-node --ports 443 --rate-mbps 200', result.stdout)
 
+    def test_auto_ports_pins_detected_ports_for_preflight_and_config_write(self):
+        result = self.flow('--container custom-node --ports auto --enable')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('detect-ports --container custom-node --ports auto', result.stderr)
+        for action in ('verify-node', 'config'):
+            self.assertIn('setup.py {} --container custom-node --ports 443,9443'.format(action), result.stdout)
+
+    def test_confirming_auto_ports_requires_numeric_selection_or_accepts_snapshot(self):
+        script = '''source "$1/install.sh"
+parse_args --ports auto
+SOURCE_DIR=/mock-source
+confirm_auto_ports=1
+python3() { echo 443,8443; }
+resolve_auto_ports
+printf 'resolved:%s\\n' "${CONFIG_ARGS[*]}"
+'''
+        for selection, expected in (('', '443,8443'), ('8443', '8443'), ('443, 8443', '443, 8443')):
+            with self.subTest(selection=selection):
+                result = subprocess.run(['bash', '-c', script, 'test', str(ROOT)], input='auto\n' + selection + '\n',
+                                        text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('请输入数字端口列表', result.stdout)
+                self.assertIn('resolved:--ports ' + expected + '\n', result.stdout)
+
     def test_current_version_or_skip_module_needs_no_build_preparation(self):
         for skip, version in ((False, '2.0.2'), (True, '2.0.1')):
             script = '''source "$1/install.sh"
@@ -164,15 +191,17 @@ run_action() {
 }
 main --menu
 '''
-        choices = '1\ncustom-node\n443,8443\ny\ny\n2\n2\nn\n2\n1\ny\n2\n2\ny\n3\n4\n5\n300\n6\n443,8443\n7\n15\n0\n'
+        choices = '1\ncustom-node\n443,8443\ny\ny\n2\n2\nn\n2\n1\ny\n2\n2\ny\n3\n4\n5\n300\n6\nauto\n6\n8443\n7\n15\n0\n'
         with tempfile.TemporaryDirectory() as folder:
             command = Path(folder) / 'brutal-watch'
-            command.write_text('#!/bin/sh\nprintf "watch:%s\\n" "$*"\n')
+            command.write_text('#!/bin/sh\nif [ "$1" = ports ]; then echo "node-a:container-a:started-at 443,8443"; '
+                               'else printf "watch:%s\\n" "$*"; fi\n')
             command.chmod(0o700)
             result = subprocess.run(['bash', '-c', script, 'test', str(ROOT), str(command)], input=choices,
                                     text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('操作未完成，退出码 1', result.stderr)
+        self.assertIn('识别到容器的 TCP 端口：443,8443', result.stdout)
         self.assertNotIn('unexpected-after-failure', result.stdout)
         actions = [line for line in result.stdout.splitlines()
                    if line.startswith(('installer:', 'watch:')) and line != 'watch:configure']
@@ -180,7 +209,9 @@ main --menu
             'installer:--install --container custom-node --ports 443,8443 --configure-node --enable',
             'installer:--uninstall --keep-module', 'installer:--uninstall --unload-module',
             'watch:on', 'watch:off', 'watch:configure --rate-mbps 300',
-            'watch:configure --ports 443,8443', 'watch:configure --cwnd-gain 15',
+            'watch:configure --ports 443,8443 --expect-target node-a:container-a:started-at',
+            'watch:configure --ports 8443 --expect-target node-a:container-a:started-at',
+            'watch:configure --cwnd-gain 15',
         ])
 
     def test_archive_wait_flag_is_forwarded_only_to_archive_helper(self):

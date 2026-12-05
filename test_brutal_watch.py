@@ -5,11 +5,12 @@ import contextlib
 import importlib.util
 import json
 from pathlib import Path
+import socket
 import tempfile
 import unittest
 import subprocess
 import io
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 spec = importlib.util.spec_from_file_location('watch', Path(__file__).with_name('brutal_watch.py'))
@@ -20,6 +21,7 @@ A, B = '8.8.8.8', '9.9.9.9'
 DEFAULT = {'dst': 'default', 'gateway': '192.0.2.1', 'dev': 'eth0', 'flags': ['onlink']}
 CFG = {'container': 'xboard-node', 'ports': [2053], 'rate_mbps': 100,
        'cwnd_gain': 20, 'ttl_seconds': 1800, 'max_ips': 1024, 'exclude_cidrs': []}
+CONTAINER_INFO = '765 true host {} 2026-01-01T00:00:00Z'.format('a' * 64)
 
 
 class CLIEncodingTests(unittest.TestCase):
@@ -89,7 +91,7 @@ class FakeHost:
     def policies(self, family):
         return copy.deepcopy(self.policy)
 
-    def peers(self, cfg):
+    def peers(self, cfg, *, expected_target=None):
         if self.scan_error:
             raise w.WatchError('ss failed')
         return set(self.peer_set)
@@ -279,6 +281,38 @@ class ManagerTests(unittest.TestCase):
                 self.assertIn('加速已启用', output)
                 self.assertEqual(self.host.kernel_rules[A + '/32']['gain'], 15)
                 self.manager(1200).off()
+
+    def test_configure_rejects_preview_from_previously_configured_container(self):
+        path = Path(self.tmp.name) / 'config.json'
+        current = json.dumps(dict(self.cfg, container='node-b', ports=[443, 8443]))
+        path.write_text(current)
+        expected = w.Host.port_target('node-a', CONTAINER_INFO.split())
+        with patch.object(self.host, 'peers') as peers:
+            code, _, error = self.configure('--ports', '443', '--expect-target', expected)
+        self.assertEqual(code, 1)
+        self.assertIn('请重新选择端口', error)
+        self.assertEqual(path.read_text(), current)
+        peers.assert_not_called()
+
+    def test_configure_rechecks_preview_after_clearing_existing_rules(self):
+        self.enable()
+        path = Path(self.tmp.name) / 'config.json'
+        current = json.dumps(self.cfg)
+        path.write_text(current)
+        target = w.Host.port_target(self.cfg['container'], CONTAINER_INFO.split())
+
+        def changed_container(container, expected):
+            self.assertEqual((container, expected), (self.cfg['container'], target))
+            self.assertEqual(self.host.kernel_rules, {})
+            raise w.WatchError('预览后的目标容器已变化，请重新选择端口')
+
+        with patch.object(self.host, 'check_port_target', create=True, side_effect=changed_container):
+            code, _, error = self.configure('--ports', '443,8443', '--expect-target', target)
+        self.assertEqual(code, 1)
+        self.assertIn('请重新选择端口', error)
+        self.assertEqual(path.read_text(), current)
+        self.assertFalse(self.manager(1100).data['enabled'])
+        self.assertTrue(self.manager(1100).data['resume_after_configure'])
 
     def test_seen_again_extends_ttl_without_reinstall(self):
         self.enable()
@@ -495,6 +529,93 @@ class ManagerTests(unittest.TestCase):
 
 
 class ParsingTests(unittest.TestCase):
+    def test_discover_xboard_excludes_health_port_even_when_it_is_the_only_listener(self):
+        config_path = '/etc/xboard-node/config.yml'
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            process = proc / '765'
+            config = process / 'root' / config_path.lstrip('/')
+            config.parent.mkdir(parents=True)
+            (process / 'exe').symlink_to('/usr/local/bin/xboard-node')
+            (process / 'cmdline').write_bytes(('xboard-node\0-c\0' + config_path + '\0').encode())
+            host = w.Host()
+            after_config = CONTAINER_INFO.replace('2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z')
+            with patch.object(w, 'PROC', proc), patch.object(host, 'run', return_value=after_config) as inspect, \
+                    patch.object(host, 'listener_protocols') as listeners:
+                for yaml_config in ('health_port: 9000\n',
+                                    'health_port: 443\ninstances:\n  - health_port: 9000\n  - health_port: 8443\n'):
+                    with self.subTest(yaml_config=yaml_config):
+                        config.write_text(yaml_config)
+                        listeners.return_value = {9000: {6}}
+                        with self.assertRaisesRegex(w.WatchError, '没有可选'):
+                            host.discover_ports('custom-node')
+                        listeners.return_value = {443: {6}, 9000: {6}, 8443: {262}}
+                        self.assertEqual(host.discover_ports('custom-node'), [443, 8443])
+                inspect.return_value = CONTAINER_INFO.replace('2026', '2000')
+                with self.assertRaisesRegex(w.WatchError, '请手动填写'):
+                    host.discover_ports('custom-node')
+                inspect.return_value = after_config
+                config.rename(config.with_name('previous.yml'))
+                config.symlink_to(config.with_name('previous.yml'))
+                with self.assertRaisesRegex(w.WatchError, '请手动填写'):
+                    host.discover_ports('custom-node')
+
+    def test_preview_rejects_recreated_container_with_same_name_before_probing_ports(self):
+        host = w.Host()
+        replaced = CONTAINER_INFO.replace('a' * 64, 'b' * 64)
+        target = host.port_target(CFG['container'], CONTAINER_INFO.split())
+        with patch.object(host, 'run', return_value=replaced), patch.object(host, 'validate_plain_tcp') as probe:
+            with self.assertRaisesRegex(w.WatchError, '请重新选择端口'):
+                host.peers(CFG, expected_target=target)
+        probe.assert_not_called()
+
+    def test_discover_ports_uses_container_listeners_and_filters_loopback_and_udp(self):
+        listeners = {
+            11: (socket.AF_INET, '0.0.0.0', 443, True, 6),
+            12: (socket.AF_INET6, '::', 443, True, 6),
+            13: (socket.AF_INET6, '::', 8443, True, 262),
+            14: (socket.AF_INET, '127.0.0.1', 9000, True, 6),
+            15: (socket.AF_INET6, '::ffff:127.0.0.1', 9001, True, 6),
+            16: (socket.AF_INET, '0.0.0.0', 9443, False, 17),
+        }
+
+        def syscall(number, *args):
+            if number == 434:
+                self.assertEqual(args[0], 765)
+                return 1000
+            self.assertEqual(number, 438)
+            return args[1]
+
+        def listener(fileno):
+            family, address, port, listening, protocol = listeners[fileno]
+            sock = MagicMock()
+            sock.__enter__.return_value = sock
+            sock.family = family
+            sock.getsockname.return_value = (address, port)
+            sock.getsockopt.side_effect = lambda level, option: listening if option == socket.SO_ACCEPTCONN else protocol
+            return sock
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / '765/fd'
+            root.mkdir(parents=True)
+            (root.parent / 'exe').symlink_to('/usr/bin/test-server')
+            for fd in listeners:
+                (root / str(fd)).symlink_to('socket:[{}]'.format(fd))
+            host = w.Host()
+            with patch.object(w, 'PROC', Path(directory)), patch.object(w.ctypes, 'CDLL') as lib, \
+                 patch.object(w.socket, 'socket', side_effect=listener), patch.object(w.os, 'close'), \
+                 patch.object(host, 'run', return_value=CONTAINER_INFO) as inspect:
+                lib.return_value.syscall.side_effect = syscall
+                self.assertEqual(host.discover_ports('xboard-node'), [443, 8443])
+                self.assertEqual(inspect.call_count, 2)
+                self.assertTrue(all(call.args[0][-1] == 'xboard-node' for call in inspect.call_args_list))
+                host.validate_plain_tcp(765, [443])
+                with self.assertRaisesRegex(w.UnsafeListener, '8443'):
+                    host.validate_plain_tcp(765, [8443])
+                inspect.side_effect = [CONTAINER_INFO, CONTAINER_INFO.replace('765 ', '766 ')]
+                with self.assertRaisesRegex(w.WatchError, '容器发生变化'):
+                    host.discover_ports('xboard-node')
+
     def test_kernel_oops_requires_recovery_before_socket_probe(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -505,7 +626,6 @@ class ParsingTests(unittest.TestCase):
                     w.Host().validate_plain_tcp(765, [2053])
 
     def test_actual_listener_protocol_guard(self):
-        import socket
         class Lib:
             def syscall(self, number, *args): return 1000 if number == 434 else 1001
         class Conn:
@@ -544,7 +664,7 @@ class ParsingTests(unittest.TestCase):
             host.validate_plain_tcp = lambda pid, ports: None
             def run(argv):
                 self.assertEqual(argv[:2], ['docker', 'inspect'])
-                return '765 true host'
+                return CONTAINER_INFO
             host.run = run
             with patch.object(w, 'PROC', Path(directory)):
                 self.assertEqual(host.peers(CFG), {'1.2.3.4'})
