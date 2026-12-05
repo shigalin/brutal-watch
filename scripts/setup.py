@@ -5,7 +5,6 @@ import copy
 import datetime
 import importlib.util
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -105,20 +104,6 @@ def update_compose(raw, name, inherited_godebug=''):
     return updated
 
 
-def atomic_text(path, text, mode=0o600):
-    temp = path.with_name(path.name + '.brutal-watch.tmp')
-    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
-    try:
-        with os.fdopen(fd, 'w') as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temp, mode)
-        os.replace(temp, path)
-    finally:
-        if temp.exists(): temp.unlink()
-
-
 def ensure_idle():
     data = watch.Store(watch.STATE).load(watch.Host().boot_id())
     if data['enabled'] or data['entries']:
@@ -132,20 +117,11 @@ def ensure_idle():
 def write_config(args, dry_run=False):
     path = watch.CONFIG
     current = watch.config_load(path) if path.exists() else None
-    cfg = current.copy() if current is not None else json.loads((ROOT / 'config.example.json').read_text())
-    # Explicit arguments override existing values; omitted options retain them.
-    for key in cfg:
-        value = getattr(args, key, None)
-        if value is not None: cfg[key] = value
-    watch.validate_config(cfg)
+    base = current if current is not None else watch.config_load(ROOT / 'config.example.json')
+    cfg = watch.merge_config(base, args)
     if dry_run or cfg == current:
         return cfg
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if current is not None:
-        backup = path.with_name(path.name + '.bak.' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
-        atomic_text(backup, path.read_text())
-        print('原配置已备份：{}'.format(backup))
-    atomic_text(path, json.dumps(cfg, ensure_ascii=False, indent=2) + '\n')
+    watch.save_config(path, cfg)
     return watch.config_load(path)
 
 
@@ -185,7 +161,7 @@ def configure_node(cfg):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     backup = target.with_name(target.name + '.before-brutal-watch-' + stamp)
     shutil.copy2(target, backup)
-    atomic_text(target, changed, target.stat().st_mode & 0o777)
+    watch.atomic_text(target, changed, target.stat().st_mode & 0o777)
     recreate = command + ['up', '-d', '--no-deps', '--no-build', '--force-recreate', name]
     recreate_started = False
     stage = 'Compose 配置渲染'
@@ -221,7 +197,7 @@ def configure_node(cfg):
             detail = str(exc)
         reason = '{}失败（{}）'.format(stage, detail)
         try:
-            atomic_text(target, raw, backup.stat().st_mode & 0o777)
+            watch.atomic_text(target, raw, backup.stat().st_mode & 0o777)
         except Exception as restore_error:
             container_state = ('已尝试按修改后的配置重建容器，容器尚未回滚，运行状态需人工确认'
                                if recreate_started else '容器未重建')
@@ -262,8 +238,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['idle', 'config', 'validate-config', 'configure-node', 'verify-node', 'resolve-mptcp-block'])
     parser.add_argument('--container')
-    parser.add_argument('--ports', type=lambda s: [int(x) for x in s.split(',')])
-    parser.add_argument('--rate-mbps', type=int)
+    watch.add_rule_config_options(parser)
     parser.add_argument('--ttl-seconds', type=int)
     parser.add_argument('--max-ips', type=int)
     args = parser.parse_args()

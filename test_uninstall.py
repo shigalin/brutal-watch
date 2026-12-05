@@ -281,6 +281,20 @@ class UninstallTests(unittest.TestCase):
                 self.assertIn(['docker', 'start', 'a' * 64], self.actions)
                 self.assertNotIn(['rmmod', '-f', 'brutal'], self.actions)
 
+    def test_missing_listener_refuses_to_stop_running_node(self):
+        self.load()
+        cfg = {'container': 'my-node', 'ports': [8443]}
+        with patch.object(uninstall.watch, 'config_load', return_value=cfg), \
+             patch.object(uninstall, 'try_unload', return_value=(False, 'Module brutal is in use')), \
+             patch.object(uninstall, 'node_ready', side_effect=uninstall.watch.WatchError('未监听 8443')), \
+             patch.object(uninstall.time, 'monotonic', side_effect=range(0, 1000, 60)):
+            with self.assertRaisesRegex(ValueError, '停止前.*未监听 8443'):
+                with uninstall.unload_module():
+                    self.fail('没有监听端口的节点不能被停止')
+        self.assertFalse(any(a[:2] in (['docker', 'stop'], ['docker', 'start']) for a in self.actions))
+        self.assertFalse((uninstall.STATE / 'uninstall-node.json').exists())
+        self.assertTrue(uninstall.LOADED.exists())
+
     def test_stopped_node_waits_for_unload_and_stays_stopped(self):
         for failure in ('none', 'unload', 'body'):
             with self.subTest(failure=failure):

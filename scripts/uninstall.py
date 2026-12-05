@@ -220,7 +220,11 @@ def unload_module():
         if not re.fullmatch(r'[0-9a-f]{64}', container_id):
             raise ValueError('无法确认目标容器 ID，尚未停止节点')
         record = {'container': container, 'id': container_id, 'ports': cfg['ports']}
-    if was_running:
+        try:
+            node_ready(record)
+        except (OSError, ValueError, watch.WatchError, subprocess.SubprocessError) as exc:
+            raise ValueError('停止前无法确认目标容器的配置端口，保留节点及模块：{}；rmmod：{}'.format(
+                watch.short_error(exc), error)) from exc
         print('模块未能卸载，停止节点容器并中断现有连接：' + container, flush=True)
     else:
         print('目标节点已停止，等待模块释放并重试卸载：' + container, flush=True)

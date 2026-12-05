@@ -1,6 +1,7 @@
 """Host-network mutations are simulated; tests never call ip, docker or modprobe."""
 
 import copy
+import contextlib
 import importlib.util
 import json
 from pathlib import Path
@@ -18,7 +19,7 @@ spec.loader.exec_module(w)
 A, B = '8.8.8.8', '9.9.9.9'
 DEFAULT = {'dst': 'default', 'gateway': '192.0.2.1', 'dev': 'eth0', 'flags': ['onlink']}
 CFG = {'container': 'xboard-node', 'ports': [2053], 'rate_mbps': 100,
-       'ttl_seconds': 1800, 'max_ips': 1024, 'exclude_cidrs': []}
+       'cwnd_gain': 20, 'ttl_seconds': 1800, 'max_ips': 1024, 'exclude_cidrs': []}
 
 
 class CLIEncodingTests(unittest.TestCase):
@@ -93,7 +94,7 @@ class FakeHost:
             raise w.WatchError('ss failed')
         return set(self.peer_set)
 
-    def timer(self, action):
+    def timer(self, action, *, wait=False):
         self.actions.append(('timer', action))
 
     def timer_status(self):
@@ -109,7 +110,7 @@ class FakeHost:
             if parts[1] in self.kernel_rules:
                 raise AssertionError('test guard: existing rule was overwritten')
             self.kernel_rules[parts[1]] = {'id': self.next_id, 'rate': int(parts[2].split('=')[1]),
-                                         'gain': 20, 'lock': 1, 'members': 0, 'sent': 0}
+                                         'gain': int(parts[3].split('=')[1]), 'lock': 1, 'members': 0, 'sent': 0}
             self.next_id += 1
         elif parts[0] == 'del':
             if self.fail_rule_del:
@@ -166,6 +167,118 @@ class ManagerTests(unittest.TestCase):
         self.assertIn('onlink', route)
         self.assertEqual(route[-3:], ('congctl', 'lock', 'brutal'))
         self.assertEqual(self.host.route_list[0], DEFAULT)
+
+    def configure(self, *options):
+        folder = Path(self.tmp.name)
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(w.sys, 'argv', ['brutal-watch', 'configure', *options]), \
+             patch.object(w.sys, 'platform', 'linux'), patch.object(w.os, 'geteuid', return_value=0), \
+             patch.object(w, 'Host', return_value=self.host), patch.object(w, 'STATE', self.store.path), \
+             patch.object(w, 'CONFIG', folder / 'config.json'), patch.object(w, 'LOCK', folder / 'runtime.lock'), \
+             patch.object(w, 'INSTALL_LOCK', folder / 'install.lock'), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return w.main(), out.getvalue(), err.getvalue()
+
+    def test_configure_applies_new_rule_settings_and_cleans_up_legacy_state(self):
+        m = self.enable()
+        del m.data['entries'][A]['cwnd_gain']
+        m.save()
+        folder = Path(self.tmp.name)
+        path = folder / 'config.json'
+        legacy = json.dumps({key: value for key, value in self.cfg.items() if key != 'cwnd_gain'})
+        path.write_text(legacy)
+        self.assertIn('cwnd_gain：20', self.configure()[1])
+        code, output, error = self.configure('--cwnd-gain', '15', '--rate-mbps', '300', '--ports', '443,8443')
+        self.assertEqual(code, 0, error)
+        self.assertIn('加速已启用', output)
+        self.assertEqual(w.config_load(path), dict(self.cfg, cwnd_gain=15, rate_mbps=300, ports=[443, 8443]))
+        self.assertEqual([backup.read_text() for backup in folder.glob('config.json.bak.*')], [legacy])
+        rule = self.host.kernel_rules[A + '/32']
+        self.assertEqual((rule['id'], rule['gain'], rule['rate']), (2, 15, 37_500_000))
+        m = self.manager(1100)
+        self.assertEqual(m.status()['entries'][A]['cwnd_gain'], 15)
+        m.off()
+        self.assertEqual(self.host.kernel_rules, {})
+
+    def test_configure_validates_before_pausing_and_keeps_config_on_failed_cleanup(self):
+        self.enable()
+        folder = Path(self.tmp.name)
+        path = folder / 'config.json'
+        original = json.dumps(self.cfg)
+        path.write_text(original)
+        self.host.actions.clear()
+        for value in ('4', '81'):
+            self.assertEqual(self.configure('--cwnd-gain', value)[0], 1)
+        with patch.object(self.host, 'peers', side_effect=w.WatchError('端口未就绪')):
+            self.assertIn('端口未就绪', self.configure('--ports', '8443')[2])
+        self.assertEqual(self.host.actions, [])
+        self.assertTrue(self.manager(1100).data['enabled'])
+
+        self.host.kernel_rules[A + '/32']['gain'] = 25
+        code, _, error = self.configure('--cwnd-gain', '15')
+        self.assertEqual(code, 1)
+        self.assertIn('规则清理没有进展', error)
+        self.assertEqual(path.read_text(), original)
+        self.assertEqual(list(folder.glob('config.json.bak.*')), [])
+        self.assertEqual(self.host.kernel_rules[A + '/32']['gain'], 25)
+        self.assertFalse(self.manager(1100).data['enabled'])
+
+    def test_configure_respects_install_lock_and_preserves_disabled_state(self):
+        folder = Path(self.tmp.name)
+        path = folder / 'config.json'
+        original = json.dumps(self.cfg)
+        path.write_text(original)
+        with w.exclusive_lock(folder / 'install.lock'):
+            self.assertEqual(self.configure('--cwnd-gain', '5')[0], 1)
+        self.assertEqual(path.read_text(), original)
+        self.host.loaded = False
+        with patch.object(self.host, 'peers', side_effect=w.WatchError('端口未就绪')):
+            code, _, error = self.configure('--ports', '8443')
+        self.assertEqual(code, 1)
+        self.assertIn('端口未就绪', error)
+        self.assertEqual(path.read_text(), original)
+        self.assertEqual(list(folder.glob('config.json.bak.*')), [])
+        code, output, error = self.configure('--cwnd-gain', '80', '--ports', '8443')
+        self.assertEqual(code, 0, error)
+        self.assertIn('加速已禁用', output)
+        self.assertEqual(w.config_load(path), dict(self.cfg, cwnd_gain=80, ports=[8443]))
+        self.assertEqual(self.host.actions, [])
+
+    def test_configure_retries_restore_failure_with_same_saved_value(self):
+        path = Path(self.tmp.name) / 'config.json'
+        for failed_action in ('enable', 'start', 'save'):
+            with self.subTest(failed_action=failed_action):
+                self.enable()
+                path.write_text(json.dumps(self.cfg))
+                timer = self.host.timer
+                save = w.Store.save
+
+                def fail_timer(action, **kwargs):
+                    if action == failed_action:
+                        raise w.WatchError('模拟恢复失败')
+                    return timer(action, **kwargs)
+
+                def fail_save_after_timer_start(store, data):
+                    if failed_action == 'save' and self.host.actions[-1:] == [('timer', 'start')]:
+                        raise OSError('模拟恢复失败')
+                    return save(store, data)
+
+                with patch.object(self.host, 'timer', side_effect=fail_timer), \
+                        patch.object(w.Store, 'save', fail_save_after_timer_start):
+                    code, _, error = self.configure('--cwnd-gain', '15')
+                self.assertEqual(code, 1)
+                self.assertIn('模拟恢复失败', error)
+                self.assertEqual(self.host.actions[-2:], [('timer', 'disable'), ('timer', 'stop')])
+                self.assertEqual(w.config_load(path)['cwnd_gain'], 15)
+                self.assertFalse(self.manager(1100).data['enabled'])
+                self.assertEqual(self.host.kernel_rules, {})
+                self.assertIn('加速待恢复', self.configure()[1])
+
+                code, output, error = self.configure('--cwnd-gain', '15')
+                self.assertEqual(code, 0, error)
+                self.assertIn('加速已启用', output)
+                self.assertEqual(self.host.kernel_rules[A + '/32']['gain'], 15)
+                self.manager(1200).off()
 
     def test_seen_again_extends_ttl_without_reinstall(self):
         self.enable()

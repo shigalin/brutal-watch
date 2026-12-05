@@ -28,13 +28,17 @@ PACKAGE_INDEX_UPDATED=0
 usage() {
   cat <<'EOF'
 用法：bash install.sh [选项]
+      bash install.sh --menu
       bash install.sh --uninstall [--keep-module | --unload-module]
+  --menu               打开交互菜单（终端内无参数运行时默认打开）
+  --install            直接安装或更新，可搭配安装参数
   --uninstall          关闭并清理加速，删除工具、配置、状态及本项目安装的 DKMS 模块
   --keep-module        卸载时保留内核模块、brutalctl 和 DKMS 构建入口
   --unload-module      允许移除当前已加载的 brutal 模块（包括外部安装的模块），必要时中断目标节点连接
   --container NAME     目标容器（首次安装默认 xboard-node）
   --ports 443,8443      节点监听端口（首次安装默认 443）
   --rate-mbps MBPS      每个 IP 的目标速率（首次安装默认 200 Mbps）
+  --cwnd-gain N         拥塞窗口增益，整数 5–80（首次安装默认 20，即 2.0 倍）
   --ttl-seconds 1800    最后出现后的保留时间
   --max-ips 1024        最大状态条目数
   --compiler POLICY    auto（默认）/ native / docker
@@ -43,7 +47,7 @@ usage() {
   --enable             安装、验证完成后开启加速及开机自启
   --skip-module        使用已安装的模块，不安装 DKMS 或编译模块
   --help               查看帮助
-默认安装或升级到项目固定的最新官方稳定版，不调整节点、不启用加速。
+直接安装或升级使用项目固定的官方稳定版，默认不调整节点、不启用加速。
 重复安装仅更新显式传入的配置参数，其余保留；配置变化时先备份原文件。
 重复安装会自动 off 并确认规则清理完成；内存中旧模块不会强制卸载，升级后可能需要手动重启。
 只支持 Debian/Ubuntu、systemd、x86_64/aarch64、现有 Docker host 网络节点。
@@ -62,6 +66,7 @@ parse_args() {
   while (($#)); do
     case "$1" in
       --help|-h) usage; exit 0 ;;
+      --install) INSTALL_REQUESTED=1; shift ;;
       --uninstall) UNINSTALL=1; shift ;;
       --keep-module) KEEP_MODULE=1; shift ;;
       --unload-module) UNLOAD_MODULE=1; shift ;;
@@ -77,7 +82,7 @@ parse_args() {
         (($# >= 2)) || die '--archive-wait-minutes 缺少参数'
         [[ "$2" =~ ^([1-9]|[12][0-9]|30)$ ]] || die '--archive-wait-minutes 必须是 1–30 的整数'
         ARCHIVE_ARGS=(--archive-wait-minutes "$2"); shift 2 ;;
-      --container|--ports|--rate-mbps|--ttl-seconds|--max-ips)
+      --container|--ports|--rate-mbps|--cwnd-gain|--ttl-seconds|--max-ips)
         INSTALL_REQUESTED=1
         (($# >= 2)) || die "$1 缺少参数"
         CONFIG_ARGS+=("$1" "$2"); shift 2 ;;
@@ -385,7 +390,7 @@ install_tool() {
 acquire_install_lock() {
   command -v flock >/dev/null || die '缺少 flock（util-linux）'
   exec 9>/run/brutal-watch-install.lock
-  flock -n 9 || die '已有安装任务正在运行'
+  flock -n 9 || die '已有安装、卸载或配置修改正在运行'
 }
 
 stop_existing_watch() {
@@ -467,7 +472,7 @@ uninstall_main() {
   release_runtime_lock
 }
 
-main() {
+run_action() {
   parse_args "$@"
   if [[ "$UNINSTALL" == 1 ]]; then
     uninstall_main
@@ -503,6 +508,107 @@ main() {
     "$WATCH_COMMAND" on
   else
     echo '安装和检查完成，加速保持关闭。执行 brutal-watch on 开启。'
+  fi
+}
+
+menu_run() {
+  local result
+  # Keep the action's errexit and cleanup trap isolated from the menu loop.
+  set +e
+  (set -e; "$@")
+  result=$?
+  set -e
+  if ((result != 0)); then
+    printf '操作未完成，退出码 %s。\n' "$result" >&2
+  fi
+}
+
+menu_install() {
+  local container ports configure enable
+  local options=(--install)
+  IFS= read -r -p '容器名 [回车使用当前值或默认 xboard-node]：' container || return 0
+  IFS= read -r -p 'TCP 端口列表 [回车使用当前值或默认 443]：' ports || return 0
+  IFS= read -r -p '允许调整 Compose 并重建节点以禁用 MPTCP？重建会短暂断开连接 [y/N]：' configure || return 0
+  IFS= read -r -p '安装通过后开启加速及开机自启？[y/N]：' enable || return 0
+  [[ -z "$container" ]] || options+=(--container "$container")
+  [[ -z "$ports" ]] || options+=(--ports "$ports")
+  [[ "$configure" != [yY] ]] || options+=(--configure-node)
+  [[ "$enable" != [yY] ]] || options+=(--enable)
+  menu_run run_action "${options[@]}"
+}
+
+menu_uninstall() {
+  local choice option confirm
+  cat <<'EOF'
+1) 卸载工具，保留内核模块和 DKMS
+2) 卸载工具和本项目安装的 DKMS，并卸载当前已加载的 brutal 模块（占用时可能中断节点连接）
+0) 返回
+EOF
+  IFS= read -r -p '请选择卸载范围：' choice || return 0
+  case "$choice" in
+    1) option=--keep-module ;;
+    2) option=--unload-module ;;
+    0|'') return 0 ;;
+    *) echo '请输入 0、1 或 2。'; return 0 ;;
+  esac
+  IFS= read -r -p '确认删除工具、配置和状态？[y/N]：' confirm || return 0
+  if [[ "$confirm" == [yY] ]]; then
+    menu_run run_action --uninstall "$option"
+  fi
+}
+
+menu() {
+  local choice value option prompt
+  while :; do
+    printf '\nbrutal-watch 管理菜单\n'
+    if [[ -x "$WATCH_COMMAND" ]]; then
+      "$WATCH_COMMAND" configure 2>/dev/null || echo '已安装，当前配置读取失败。旧版可先选择安装或更新。'
+    else
+      echo '当前未安装 brutal-watch。'
+    fi
+    cat <<'EOF'
+1) 安装或更新
+2) 卸载
+3) 启用加速及开机自启
+4) 禁用加速及开机自启
+5) 修改每 IP 速率
+6) 修改监控端口
+7) 修改拥塞窗口增益（cwnd_gain）
+0) 退出
+EOF
+    IFS= read -r -p '请选择：' choice || return 0
+    case "$choice" in
+      0) return 0 ;;
+      1) menu_install; continue ;;
+      2) menu_uninstall; continue ;;
+      3|4|5|6|7) ;;
+      *) echo '请输入菜单中的编号。'; continue ;;
+    esac
+    if [[ ! -x "$WATCH_COMMAND" ]]; then
+      echo '请先选择 1 安装 brutal-watch。'
+      continue
+    fi
+    case "$choice" in
+      3) menu_run "$WATCH_COMMAND" on; continue ;;
+      4) menu_run "$WATCH_COMMAND" off; continue ;;
+      5) option=--rate-mbps; prompt='每 IP 速率（Mbps，1–100000）' ;;
+      6) option=--ports; prompt='完整的 TCP 端口列表（如 443,8443）' ;;
+      7) option=--cwnd-gain; prompt='拥塞窗口增益（5–80，20 表示 2.0 倍）' ;;
+    esac
+    IFS= read -r -p "${prompt}，回车取消：" value || return 0
+    [[ -n "$value" ]] || continue
+    menu_run "$WATCH_COMMAND" configure "$option" "$value"
+  done
+}
+
+main() {
+  if [[ ${1:-} == --menu ]]; then
+    (($# == 1)) || die '--menu 不能与其他参数混用'
+    menu
+  elif (($# == 0)) && [[ -t 0 ]]; then
+    menu
+  else
+    run_action "$@"
   fi
 }
 if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

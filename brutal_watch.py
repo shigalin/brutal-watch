@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import ctypes
+import datetime
 import fcntl
 import ipaddress
 import json
@@ -20,13 +21,16 @@ import time
 CONFIG = Path('/etc/brutal-watch/config.json')
 STATE = Path('/var/lib/brutal-watch/state.json')
 LOCK = Path('/run/brutal-watch.lock')
+INSTALL_LOCK = Path('/run/brutal-watch-install.lock')
 RULES = Path('/proc/net/tcp_brutal/rules')
 PROC = Path('/proc')
 TIMER = 'brutal-watch.timer'
 # Deliberately different from brutalctl's 233. Ownership also requires saved state.
 ROUTE_PROTOCOL = 234
 ROUTE_METRIC = 42700
-GAIN = 20
+DEFAULT_CWND_GAIN = 20
+# TCP Brutal v2 uses integer tenths and validates the same bounds in brutal_rules.c.
+MIN_CWND_GAIN, MAX_CWND_GAIN = 5, 80
 MAX_ACTIONS = 32
 
 
@@ -55,13 +59,16 @@ def config_load(path):
 
 def validate_config(raw):
     expected = {'container', 'ports', 'rate_mbps', 'ttl_seconds', 'max_ips', 'exclude_cidrs'}
-    if not isinstance(raw, dict) or set(raw) != expected:
+    if not isinstance(raw, dict) or raw.keys() - {'cwnd_gain'} != expected:
         raise WatchError('配置字段不完整或含未知字段，请参照 config.example.json')
+    if 'cwnd_gain' not in raw:
+        raw = dict(raw, cwnd_gain=DEFAULT_CWND_GAIN)
     if not isinstance(raw['container'], str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', raw['container']):
         raise WatchError('container 名称无效')
     if not isinstance(raw['ports'], list) or not raw['ports'] or any(type(p) is not int or not 1 <= p <= 65535 for p in raw['ports']):
         raise WatchError('ports 必须为有效 TCP 端口列表')
-    for name, low, high in [('rate_mbps', 1, 100000), ('ttl_seconds', 60, 86400), ('max_ips', 1, 10000)]:
+    for name, low, high in [('rate_mbps', 1, 100000), ('cwnd_gain', MIN_CWND_GAIN, MAX_CWND_GAIN),
+                            ('ttl_seconds', 60, 86400), ('max_ips', 1, 10000)]:
         if type(raw[name]) is not int or not low <= raw[name] <= high:
             raise WatchError('{} 超出允许范围 {}..{}'.format(name, low, high))
     if not isinstance(raw['exclude_cidrs'], list):
@@ -69,6 +76,47 @@ def validate_config(raw):
     for value in raw['exclude_cidrs']:
         ipaddress.ip_network(value)
     return raw
+
+
+def merge_config(current, args):
+    cfg = current.copy()
+    for key in cfg:
+        value = getattr(args, key, None)
+        if value is not None:
+            cfg[key] = value
+    return validate_config(cfg)
+
+
+def atomic_text(path, text, mode=0o600):
+    temp = path.with_name(path.name + '.brutal-watch.tmp')
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temp, mode)
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def save_config(path, cfg):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.exists():
+        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+        backup = path.with_name(path.name + '.bak.' + stamp)
+        atomic_text(backup, path.read_text())
+        print('原配置已备份：{}'.format(backup))
+    atomic_text(path, json.dumps(cfg, ensure_ascii=False, indent=2) + '\n')
+
+
+def add_rule_config_options(parser):
+    parser.add_argument('--ports', type=lambda s: [int(x) for x in s.split(',')],
+                        help='完整的 TCP 端口列表，例如 443,8443')
+    parser.add_argument('--rate-mbps', type=int, help='每个 IP 的目标速率（Mbps）')
+    parser.add_argument('--cwnd-gain', type=int, help='拥塞窗口增益（5–80，20 表示 2.0 倍）')
 
 
 def canonical_ip(value):
@@ -231,6 +279,9 @@ class Store:
                 raise ValueError('missing state fields')
             if data['version'] != 1 or type(data['enabled']) is not bool or not isinstance(data['entries'], dict):
                 raise ValueError('state schema')
+            resume = data.get('resume_after_configure', False)
+            if type(resume) is not bool or (resume and data['enabled']):
+                raise ValueError('invalid configuration resume state')
             if not isinstance(data['boot_id'], str) or not isinstance(data['error'], str):
                 raise ValueError('state metadata')
             if len(data['entries']) > 10000:
@@ -243,6 +294,9 @@ class Store:
                         raise ValueError('bad timestamp or rate')
                 if entry['expires_at'] < entry['last_seen'] or type(entry['rate']) is not int or entry['rate'] <= 0:
                     raise ValueError('invalid deadline or rate')
+                gain = entry.setdefault('cwnd_gain', DEFAULT_CWND_GAIN)
+                if type(gain) is not int or not MIN_CWND_GAIN <= gain <= MAX_CWND_GAIN:
+                    raise ValueError('invalid cwnd gain')
                 if entry['phase'] not in ('new', 'rule_pending', 'route_pending', 'active', 'cleanup') or not isinstance(entry['error'], str):
                     raise ValueError('invalid phase or error')
                 if entry.get('rule_id') is not None and (type(entry['rule_id']) is not int or entry['rule_id'] < 1):
@@ -411,8 +465,8 @@ class Host:
         finally:
             os.close(pidfd)
 
-    def timer(self, action):
-        if action in ('start', 'stop'):
+    def timer(self, action, *, wait=False):
+        if action in ('start', 'stop') and not wait:
             self.run(['systemctl', '--no-block', action, TIMER])
         else:
             self.run(['systemctl', action, TIMER])
@@ -442,7 +496,7 @@ class Manager:
 
     def own_rule(self, entry, rule):
         return (entry.get('rule_id') is not None and entry['rule_id'] == rule['id']
-                and rule['rate'] == entry['rate'] and rule['gain'] == GAIN and rule['lock'] == 1)
+                and rule['rate'] == entry['rate'] and rule['gain'] == entry['cwnd_gain'] and rule['lock'] == 1)
 
     def remove(self, address, entry):
         if entry['phase'] == 'new' and entry.get('rule_id') is None and entry.get('plan') is None:
@@ -502,9 +556,9 @@ class Manager:
         if prefix not in rules:
             entry.update(phase='rule_pending', rule_id=None)
             self.save()  # Write-ahead intent. Unknown rule IDs after a crash are not adopted.
-            self.host.write_rule('add {} rate={} gain={} lock'.format(prefix, entry['rate'], GAIN))
+            self.host.write_rule('add {} rate={} gain={} lock'.format(prefix, entry['rate'], entry['cwnd_gain']))
             rule = self.host.rules().get(prefix)
-            if not rule or (rule['rate'], rule['gain'], rule['lock']) != (entry['rate'], GAIN, 1):
+            if not rule or (rule['rate'], rule['gain'], rule['lock']) != (entry['rate'], entry['cwnd_gain'], 1):
                 raise WatchError('规则写入后校验失败')
             entry['rule_id'] = rule['id']
             entry['phase'] = 'route_pending'
@@ -559,12 +613,14 @@ class Manager:
         self.save()
         expired = [address for address, e in entries.items() if e['expires_at'] <= self.now]
         self.cleanup(expired)
+        rate = self.cfg['rate_mbps'] * 1000000 // 8
+        gain = self.cfg['cwnd_gain']
         for address in sorted(peers - entries.keys(), key=lambda a: (ipaddress.ip_address(a).version, int(ipaddress.ip_address(a)))):
             if len(entries) >= self.cfg['max_ips']:
                 self.data['error'] = '达到最大 IP 条目数；保留已有记录，暂不添加新 IP'
                 break
             entries[address] = {'last_seen': self.now, 'expires_at': self.now + self.cfg['ttl_seconds'],
-                                'rate': self.cfg['rate_mbps'] * 1000000 // 8, 'rule_id': None,
+                                'rate': rate, 'cwnd_gain': gain, 'rule_id': None,
                                 'plan': None, 'phase': 'new', 'route_intent': False, 'error': ''}
         self.save()
         # Rotate work by oldest successful reconciliation so large sets cannot starve.
@@ -576,8 +632,8 @@ class Manager:
                 if entry['phase'] == 'cleanup':
                     self.remove(address, entry)
                     continue
-                if entry['rate'] != self.cfg['rate_mbps'] * 1000000 // 8:
-                    raise WatchError('速率配置已改变，请先 off 清理，再 on 应用新配置')
+                if (entry['rate'], entry['cwnd_gain']) != (rate, gain):
+                    raise WatchError('速率或拥塞窗口增益已改变，请先 off 清理，再 on 应用新配置')
                 self.install(address, entry)
             except (WatchError, OSError, subprocess.SubprocessError) as exc:
                 entry['error'] = short_error(exc)
@@ -590,21 +646,37 @@ class Manager:
         self.host.peers(self.cfg)  # Refuse enabling against the wrong process/network mode.
         self.host.module(load=True)
         self.host.run(['systemctl', 'cat', TIMER])
-        self.data['enabled'] = True
-        self.save()
-        self.host.timer('enable')
-        self.host.timer('start')
+        was_enabled = self.data['enabled']
+        resume = self.data.get('resume_after_configure', False)
+        try:
+            self.host.timer('enable')
+            # Wait for the timer unit itself. Any tick it starts waits for the runtime lock.
+            self.host.timer('start', wait=True)
+            self.data['enabled'] = True
+            self.data.pop('resume_after_configure', None)
+            self.save()
+        except (WatchError, OSError, subprocess.SubprocessError, KeyboardInterrupt):
+            if not was_enabled:
+                self.off(resume_after_configure=resume)
+            raise
         self.tick()
 
-    def off(self):
+    def off(self, *, resume_after_configure=False):
         self.data['enabled'] = False
-        self.save()  # Any waiting tick must see disabled before it can add anything.
+        if resume_after_configure:
+            self.data['resume_after_configure'] = True
+        else:
+            self.data.pop('resume_after_configure', None)
         errors = []
-        for action in ('disable', 'stop'):
-            try:
-                self.host.timer(action)
-            except (WatchError, OSError, subprocess.SubprocessError) as exc:
-                errors.append(short_error(exc))
+        try:
+            self.save()  # Record disabled before a waiting tick can acquire the lock.
+        finally:
+            # Also try to stop scheduling if persisting state failed during rollback.
+            for action in ('disable', 'stop'):
+                try:
+                    self.host.timer(action)
+                except (WatchError, OSError, subprocess.SubprocessError) as exc:
+                    errors.append(short_error(exc))
         self.cleanup(list(self.data['entries']))
         if self.data['entries']:
             # No additions; keep retrying removals this boot, without enabling at boot.
@@ -615,8 +687,44 @@ class Manager:
         self.data['error'] = '; '.join(errors)
         self.save()
 
+    def configure(self, args, *, update):
+        current = config_load(CONFIG)
+        cfg = merge_config(current, args)
+        pending = self.data.get('resume_after_configure', False)
+        if update and (cfg != current or pending):
+            resume = self.data['enabled'] or pending
+            if resume and self.data.get('blocked_reason'):
+                raise WatchError('禁止重新开启：' + self.data['blocked_reason'])
+            if resume or cfg['ports'] != current['ports']:
+                self.host.peers(cfg)  # Reject invalid listeners before pausing working rules.
+            if self.data['enabled']:
+                self.host.module()
+            while self.data['enabled'] or self.data['entries']:
+                previous = len(self.data['entries'])
+                self.off(resume_after_configure=resume)
+                if self.data['error']:
+                    raise WatchError('暂停加速失败，原配置已保留：' + self.data['error'])
+                if self.data['entries'] and len(self.data['entries']) >= previous:
+                    raise WatchError('规则清理没有进展，原配置已保留。请用 brutal-watch status 查看。')
+            if cfg != current:
+                save_config(CONFIG, cfg)
+                print('配置已保存。')
+            if resume:
+                self.cfg = cfg
+                self.on()
+                error = self.data['error'] or next((e['error'] for e in self.data['entries'].values() if e['error']), '')
+                if error:
+                    raise WatchError('应用新配置时出现错误：' + error)
+        ports = ','.join(str(port) for port in cfg['ports'])
+        state = '已启用' if self.data['enabled'] else '已禁用'
+        if self.data.get('resume_after_configure'):
+            state = '待恢复'
+        print('加速{} | TCP 端口：{} | 每 IP：{} Mbps | cwnd_gain：{}'.format(
+            state, ports, cfg['rate_mbps'], cfg['cwnd_gain']))
+
     def status(self):
         result = {'enabled': self.data['enabled'], 'timer': self.host.timer_status(),
+                  'resume_after_configure': self.data.get('resume_after_configure', False),
                   'module_loaded': RULES.exists(), 'last_scan': self.data['last_scan'],
                   'error': self.data['error'], 'blocked_reason': self.data.get('blocked_reason', ''), 'entries': {}}
         rules = self.host.rules()
@@ -629,7 +737,7 @@ class Manager:
             result['entries'][address] = {
                 'remaining_seconds': max(0, int(entry['expires_at'] - self.now)),
                 'last_seen': entry['last_seen'], 'expires_at': entry['expires_at'],
-                'rate_mbps': entry['rate'] * 8 / 1000000, 'phase': entry['phase'],
+                'rate_mbps': entry['rate'] * 8 / 1000000, 'cwnd_gain': entry['cwnd_gain'], 'phase': entry['phase'],
                 'rule_verified': bool(rule and self.own_rule(entry, rule)),
                 'route_verified': bool(entry.get('plan') and len(routes) == 1 and route_matches(routes[0], entry['plan'])),
                 'members': rule['members'] if rule and self.own_rule(entry, rule) else None,
@@ -642,10 +750,13 @@ class Manager:
 
 
 @contextlib.contextmanager
-def exclusive_lock(path):
+def exclusive_lock(path, blocking=True):
     fd = os.open(str(path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise WatchError('已有安装、卸载或配置修改正在运行，请稍后重试') from exc
         yield
     finally:
         os.close(fd)
@@ -654,8 +765,12 @@ def exclusive_lock(path):
 def main():
     configure_output()
     parser = argparse.ArgumentParser(description='独立 TCP Brutal v2 IP 规则管理；不修改节点部署')
-    parser.add_argument('command', choices=('check', 'on', 'off', 'status', 'tick'))
+    parser.add_argument('command', choices=('check', 'on', 'off', 'status', 'tick', 'configure'))
+    add_rule_config_options(parser)
     args = parser.parse_args()
+    update = any(value is not None for value in (args.ports, args.rate_mbps, args.cwnd_gain))
+    if update and args.command != 'configure':
+        parser.error('配置参数只用于 configure')
     if sys.platform != 'linux' or os.geteuid() != 0:
         parser.exit(1, '请在 Linux 宿主机上以 root 执行。\n')
     try:
@@ -676,8 +791,12 @@ def main():
                               'state_entries': len(data['entries']), 'timer': host.timer_status(),
                               'note': '只读检查通过；安装规则前还会逐 IP 检查冲突。'}, ensure_ascii=False))
             return 0
-        with exclusive_lock(LOCK):
+        config_lock = exclusive_lock(INSTALL_LOCK, blocking=False) if update else contextlib.nullcontext()
+        with config_lock, exclusive_lock(LOCK):
             manager = Manager({}, Store(STATE), host)
+            if args.command == 'configure':
+                manager.configure(args, update=update)
+                return 0
             # A broken/deleted config must not prevent off or pending cleanup.
             if args.command == 'on' or (args.command == 'tick' and manager.data['enabled']):
                 manager.cfg = config_load(CONFIG)

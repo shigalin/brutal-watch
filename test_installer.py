@@ -69,10 +69,10 @@ main %s
                     self.assertNotIn('runtime-locked', result.stdout)
 
     def test_explicit_configuration_and_enable_order(self):
-        result = self.flow('--configure-node --enable --ports 443 --rate-mbps 200')
+        result = self.flow('--configure-node --enable --ports 443 --rate-mbps 200 --cwnd-gain 15')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('setup.py config --ports 443 --rate-mbps 200', result.stdout)
-        self.assertIn('validate-config --ports 443 --rate-mbps 200', result.stdout)
+        self.assertIn('setup.py config --ports 443 --rate-mbps 200 --cwnd-gain 15', result.stdout)
+        self.assertIn('validate-config --ports 443 --rate-mbps 200 --cwnd-gain 15', result.stdout)
         self.assertLess(result.stdout.index('validate-config'), result.stdout.index('prepare'))
         self.assertLess(result.stdout.index('prepare'), result.stdout.index('watch:off'))
         self.assertLess(result.stdout.index('runtime-locked'), result.stdout.index('setup.py config '))
@@ -151,6 +151,37 @@ modprobe() { echo unexpected-load; }
         result = subprocess.run(['bash', str(ROOT / 'install.sh'), '--help'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)
         self.assertIn('--configure-node', result.stdout)
+
+    def test_menu_dispatches_actions_and_survives_failed_install(self):
+        script = '''source "$1/install.sh"
+WATCH_COMMAND=$2
+run_action() {
+  printf 'installer:%s\\n' "$*"
+  if [[ "$1" == --install ]]; then
+    false
+    echo unexpected-after-failure
+  fi
+}
+main --menu
+'''
+        choices = '1\ncustom-node\n443,8443\ny\ny\n2\n2\nn\n2\n1\ny\n2\n2\ny\n3\n4\n5\n300\n6\n443,8443\n7\n15\n0\n'
+        with tempfile.TemporaryDirectory() as folder:
+            command = Path(folder) / 'brutal-watch'
+            command.write_text('#!/bin/sh\nprintf "watch:%s\\n" "$*"\n')
+            command.chmod(0o700)
+            result = subprocess.run(['bash', '-c', script, 'test', str(ROOT), str(command)], input=choices,
+                                    text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('操作未完成，退出码 1', result.stderr)
+        self.assertNotIn('unexpected-after-failure', result.stdout)
+        actions = [line for line in result.stdout.splitlines()
+                   if line.startswith(('installer:', 'watch:')) and line != 'watch:configure']
+        self.assertEqual(actions, [
+            'installer:--install --container custom-node --ports 443,8443 --configure-node --enable',
+            'installer:--uninstall --keep-module', 'installer:--uninstall --unload-module',
+            'watch:on', 'watch:off', 'watch:configure --rate-mbps 300',
+            'watch:configure --ports 443,8443', 'watch:configure --cwnd-gain 15',
+        ])
 
     def test_archive_wait_flag_is_forwarded_only_to_archive_helper(self):
         with tempfile.TemporaryDirectory() as folder:

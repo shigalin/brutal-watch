@@ -181,7 +181,7 @@ class ConfigTests(unittest.TestCase):
             with patch.object(setup.watch, 'CONFIG', path):
                 setup.write_config(self.args(rate_mbps=80))
                 previous = path.read_bytes()
-                with patch.object(setup, 'atomic_text', side_effect=OSError('backup failed')) as write:
+                with patch.object(setup.watch, 'atomic_text', side_effect=OSError('backup failed')) as write:
                     with self.assertRaises(OSError):
                         setup.write_config(self.args(rate_mbps=200))
                 self.assertEqual(write.call_count, 1)
@@ -197,7 +197,7 @@ class ConfigureTransactionTests(unittest.TestCase):
             original = 'services:\n  node:\n    image: example:stable\n'
             path.write_text(original)
             actions = []
-            atomic_text = setup.atomic_text
+            atomic_text = setup.watch.atomic_text
             writes = []
             def write_file(*args):
                 writes.append(args)
@@ -229,7 +229,7 @@ class ConfigureTransactionTests(unittest.TestCase):
                     if unsafe: raise setup.watch.UnsafeListener('still MPTCP')
                     return set()
             with patch.object(setup.watch, 'Host', Host), patch.object(setup.time, 'sleep'), \
-                 patch.object(setup, 'atomic_text', write_file), \
+                 patch.object(setup.watch, 'atomic_text', write_file), \
                  contextlib.redirect_stdout(cli_stdout if cli_stdout is not None else io.StringIO()):
                 if changed_image or fail_restart or unsafe or fail_config:
                     with self.assertRaises(ValueError) as caught:

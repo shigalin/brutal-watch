@@ -11,6 +11,14 @@
 
 适用于 **Debian/Ubuntu、Linux >=5.10、x86_64/aarch64、systemd，以及已经运行的 Docker host 网络节点**。以 root 执行，端口替换成自己的节点端口。
 
+在终端运行 `bash install.sh` 即可打开管理菜单。远程入口可显式选择菜单：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/shigalin/brutal-watch/main/install.sh) --menu
+```
+
+菜单支持安装或更新、卸载、启用或禁用加速，以及修改速率、监控端口和 `cwnd_gain`。卸载时可选择是否保留内核模块。已安装旧版时，先选择「安装或更新」即可使用菜单的参数修改功能。自动化脚本可用 `--install` 直接安装或更新。
+
 缺少 `docker` 命令时，只有已安装的 `docker.io` 不包含客户端、Docker 服务或 `docker.socket` 已激活，且软件源提供 `docker-cli` 候选版本，安装器才会自动补装客户端，再继续检查现有节点。这适用于 Debian 13 的拆包情况；若 `docker.io` 本身包含客户端（如 Debian 12、Ubuntu 24.04），会提示检查 PATH 或修复原软件包。不会自动安装或替换 Docker 服务端或部署节点。
 
 下面的命令会先准备依赖；需要编译模块时，会先取得匹配 headers 并检查编译工具链，再备份并调整目标节点 Compose 的 `GODEBUG`、重建该容器。普通 TCP 验证通过后才安装并加载模块、开启加速及开机自启。**重建容器会短暂断开连接。**
@@ -123,18 +131,23 @@ brutalctl list
 - 删除规则只影响后续新连接，已有组成员仍可继续使用原速率直到关闭。
 - 大量 IP 或清理错误可能导致分轮处理，详见 [容量与清理机制](OPERATIONS.md#状态清理和容量)。
 
-### 修改速率、有效期、端口或排除 IP
+### 修改速率、端口或拥塞窗口增益
 
-可以重跑安装器更新显式指定的参数。例如仅将每个 IP 的目标速率改为 200 Mbps，并在完成后开启加速：
+可以使用菜单，或直接调用已安装的命令：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/shigalin/brutal-watch/main/install.sh) \
-  --rate-mbps 200 --enable
+brutal-watch configure --rate-mbps 300
+brutal-watch configure --ports 443,8443
+brutal-watch configure --cwnd-gain 15
 ```
 
-已有容器、端口、有效期、最大条目数和排除 IP 配置都会保留。安装器自动完成预检、关闭清理、配置备份和更新；无效参数在关闭加速前被拒绝。单纯修改速率不需要 `--configure-node`。
+每次只更新指定的参数，先备份再原子写入。修改端口前，节点必须已用普通 TCP 监听列表中的所有端口，即使加速已禁用。加速已开启时，命令会先验证监听，再暂停加速、清理旧规则并恢复启用。恢复失败时，菜单显示「待恢复」，排除故障后可重试同一项修改。手动禁用会取消待恢复状态。无需重装模块或重启节点。执行 `brutal-watch configure` 可查看当前端口、速率、增益和启用状态。
 
-也可以手动编辑配置（排除 IP 使用此方式）。先关闭并查看状态：
+`--ports` 填写更新后的完整列表，只改变采集范围。新规则适用于之后建立的 TCP 连接，已有连接可能继续使用旧参数。
+
+### 手动修改配置
+
+排除 IP 和保留时间等参数可手动修改。先关闭并查看状态：
 
 ```bash
 brutal-watch off
@@ -154,6 +167,7 @@ cp -p /etc/brutal-watch/config.json "/etc/brutal-watch/config.json.bak.$(date +%
   "container": "xboard-node",
   "ports": [443],
   "rate_mbps": 200,
+  "cwnd_gain": 20,
   "ttl_seconds": 1800,
   "max_ips": 1024,
   "exclude_cidrs": []
@@ -165,6 +179,7 @@ cp -p /etc/brutal-watch/config.json "/etc/brutal-watch/config.json.bak.$(date +%
 | `container` | Docker 容器名 |
 | `ports` | TCP 监听端口列表，例如 `[443, 8443]` |
 | `rate_mbps` | 每个 IP 共享的目标 Mbps，例如 50；不是 MB/s |
+| `cwnd_gain` | 整数 `5–80`，单位为 0.1 倍。`15` 为 1.5 倍，默认 `20` 为 2.0 倍，旧配置缺少此项时也使用 `20` |
 | `ttl_seconds` | 最后出现后的保留秒数，例如 1800 为 30 分钟、3600 为 1 小时 |
 | `max_ips` | 最多保存的 IP 条目数，默认 1024；达到上限会报告并暂停添加新 IP |
 | `exclude_cidrs` | 不加入加速的地址或网段，例如 `["203.0.113.10/32", "2001:db8::10/128"]`；示例地址需换成实际地址 |
@@ -175,8 +190,6 @@ cp -p /etc/brutal-watch/config.json "/etc/brutal-watch/config.json.bak.$(date +%
 brutal-watch check
 brutal-watch on
 ```
-
-这里的 `ports` 只指定采集哪些端口，不会修改节点本身的监听端口。单纯修改这些配置不需要重建节点容器，但新连接才能完整采用调整后的规则。
 
 ### 查看日志与排查
 
@@ -204,7 +217,7 @@ systemctl status brutal-watch.timer --no-pager
 直接重新运行安装入口，不需要先手动停止：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/shigalin/brutal-watch/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/shigalin/brutal-watch/main/install.sh) --install
 ```
 
 安装器完成配置、节点和模块状态预检，并准备好源码及编译依赖后，会调用固定路径 `/usr/local/sbin/brutal-watch off`；记录较多时自动分批继续清理，直到本工具规则与路由清理完成，再等待定时器和任务停止、取得运行锁并更新文件。不会停止节点容器或强断存量连接。残留条目含旧错误、导致 `off` 返回 1 时，只要后续批次的剩余数量持续下降，就继续清理；顶层错误（如 timer 操作失败）、异常退出、数量不下降或状态无法确认时中断，中止时会输出本轮清理报告，不覆盖工具和模块，保留原有清理重试机制。
@@ -294,7 +307,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/shigalin/brutal-watch/main/i
 
 **上述命令允许中断连接。** 会先尝试卸载内存中的 `brutal` 模块；若未成功，则检查配置中的目标节点容器，仍在运行时先停止，在 60 秒重试窗口内等待未关闭完的连接释放模块。没有卸载恢复记录且原本已停止的容器同样等待重试，但保持停止状态。重试超时会显示 `rmmod` 的实际错误，不直接认定为其他进程占用。仍有其他 TCP Brutal 规则、清理失败、状态损坏或文件归属不明时会报错停止；不会使用 `rmmod -f` 或自动重启宿主机。
 
-停止节点前，先原子保存容器 ID、名称和配置端口到 `/var/lib/brutal-watch/uninstall-node.json`。模块及 DKMS 操作完成或失败、收到 Ctrl+C/SIGTERM 时，都会尝试恢复该 ID 对应的容器；恢复期间暂不响应重复的 Ctrl+C/SIGTERM。启动后在 60 秒检查窗口内，每秒检查一次，要求同一容器主进程连续 3 次持有全部配置 TCP 监听端口，才清除恢复记录。Docker 启动命令最多等待 30 秒，单次状态查询最多 5 秒。该检查证明进程及监听恢复，不代表面板通信或客户端端到端连接已经验证。
+停止节点前，先确认容器主进程已持有全部配置的 TCP 监听端口，通过后才原子保存容器 ID、名称和端口到 `/var/lib/brutal-watch/uninstall-node.json` 并停止节点。模块及 DKMS 操作完成或失败、收到 Ctrl+C/SIGTERM 时，都会尝试恢复该 ID 对应的容器；恢复期间暂不响应重复的 Ctrl+C/SIGTERM。启动后在 60 秒检查窗口内，每秒检查一次，要求同一容器主进程连续 3 次持有全部配置 TCP 监听端口，才清除恢复记录。Docker 启动命令最多等待 30 秒，单次状态查询最多 5 秒。该检查证明进程及监听恢复，不代表面板通信或客户端端到端连接已经验证。
 
 恢复失败时保留记录及工具文件并报错；下次执行任一卸载模式都会先重试恢复，即使内核模块已经卸载也不会跳过。容器被删除时不会按同名新容器替代。断电或 SIGKILL 无法当场恢复，需再次执行卸载；不会安装开机恢复任务。旧版卸载没有此记录，无法据此自动恢复旧版遗留的停止状态。
 

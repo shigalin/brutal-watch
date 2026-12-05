@@ -2,6 +2,7 @@
   "container": "xboard-node",
   "ports": [443],
   "rate_mbps": 200,
+  "cwnd_gain": 20,
   "ttl_seconds": 1800,
   "max_ips": 1024,
   "exclude_cidrs": []
